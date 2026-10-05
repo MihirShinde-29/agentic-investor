@@ -98,7 +98,7 @@ export function SignificanceTile() {
 /** Today's B/C divergence stats + expandable row list with per-row
  * 15-min forward P&L (the "effect" of each divergence). */
 export function DivergenceTile() {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const { data } = useSWR<DivergencesResp>(
     "/api/experiment/divergences",
     fetcher,
@@ -134,38 +134,43 @@ export function DivergenceTile() {
         </CardTitle>
       </CardHeader>
       <CardContent>
-        <div className="flex gap-6 text-xs">
-          <div>
+        <div className="flex items-end justify-between gap-x-3 text-xs">
+          <div className="shrink-0">
             <div className="text-muted-foreground">total</div>
-            <div className="text-2xl font-semibold tabular-nums">{data.total}</div>
+            <div className="text-xl font-semibold tabular-nums">{data.total}</div>
           </div>
-          <div>
-            <div className="text-muted-foreground">B fires / C abstains</div>
-            <div className="text-xl font-semibold tabular-nums" style={{ color: armColor("B") }}>
+          <div className="shrink-0">
+            <div className="text-muted-foreground">B&nbsp;fires</div>
+            <div className="text-lg font-semibold tabular-nums" style={{ color: armColor("B") }}>
               {data.b_fires_c_abstains}
             </div>
           </div>
-          <div>
-            <div className="text-muted-foreground">C fires / B abstains</div>
-            <div className="text-xl font-semibold tabular-nums" style={{ color: armColor("C") }}>
+          <div className="shrink-0">
+            <div className="text-muted-foreground">C&nbsp;fires</div>
+            <div className="text-lg font-semibold tabular-nums" style={{ color: armColor("C") }}>
               {data.c_fires_b_abstains}
             </div>
           </div>
-          <div>
-            <div className="text-muted-foreground">
-              T+15m effect ({data.with_forward_pnl} scored)
+          {([
+            ["T+5m", data.net_forward_pnl_5min_usd ?? 0, data.with_forward_pnl_5min ?? 0],
+            ["T+15m", data.net_forward_pnl_usd, data.with_forward_pnl],
+            ["T+30m", data.net_forward_pnl_30min_usd ?? 0, data.with_forward_pnl_30min ?? 0],
+          ] as [string, number, number][]).map(([label, val, n]) => (
+            <div key={label} className="shrink-0 text-right">
+              <div className="text-muted-foreground">
+                {label}&nbsp;<span className="opacity-60">({n})</span>
+              </div>
+              <div className={cn(
+                "text-lg font-semibold tabular-nums",
+                val > 0 ? "text-success" : val < 0 ? "text-danger" : "text-muted-foreground",
+              )}>
+                {usd(val)}
+              </div>
             </div>
-            <div className={cn(
-              "text-xl font-semibold tabular-nums",
-              data.net_forward_pnl_usd > 0 ? "text-success"
-                : data.net_forward_pnl_usd < 0 ? "text-danger" : "text-muted-foreground",
-            )}>
-              {usd(data.net_forward_pnl_usd)}
-            </div>
-          </div>
+          ))}
         </div>
         {expanded && data.rows.length > 0 && (
-          <div className="mt-3 max-h-72 overflow-auto">
+          <div className="mt-3">
             <table className="w-full text-xs">
               <thead className="sticky top-0 bg-card text-muted-foreground">
                 <tr>
@@ -175,12 +180,22 @@ export function DivergenceTile() {
                   <th className="text-left font-normal">C · jev</th>
                   <th className="text-left font-normal">acted</th>
                   <th className="text-left font-normal">tickers</th>
+                  <th className="text-right font-normal">T+5m $</th>
                   <th className="text-right font-normal">T+15m $</th>
+                  <th className="text-right font-normal">T+30m $</th>
                 </tr>
               </thead>
               <tbody>
                 {data.rows.map((r, idx) => {
-                  const effect = r.acting_arm_pnl_15min_usd;
+                  const pnlCell = (v: number | null | undefined) => (
+                    <td className={cn(
+                      "py-1 text-right tabular-nums font-mono",
+                      v == null ? "text-muted-foreground"
+                        : v > 0 ? "text-success" : v < 0 ? "text-danger" : "",
+                    )}>
+                      {v == null ? "–" : usd(v)}
+                    </td>
+                  );
                   return (
                     <tr key={`${r.ts}-${idx}`} className="border-t border-border/40">
                       <td className="py-1 font-mono text-muted-foreground">
@@ -203,15 +218,13 @@ export function DivergenceTile() {
                         {r.acting_arm}
                       </td>
                       <td className="py-1 font-mono text-muted-foreground">
-                        {r.acting_arm_tickers?.join(", ") || "–"}
+                        {r.acting_arm_tickers && r.acting_arm_tickers.length > 0
+                          ? r.acting_arm_tickers.join(", ")
+                          : <span className="italic">no orders</span>}
                       </td>
-                      <td className={cn(
-                        "py-1 text-right tabular-nums font-mono",
-                        effect == null ? "text-muted-foreground"
-                          : effect > 0 ? "text-success" : effect < 0 ? "text-danger" : "",
-                      )}>
-                        {effect == null ? "–" : usd(effect)}
-                      </td>
+                      {pnlCell(r.acting_arm_pnl_5min_usd)}
+                      {pnlCell(r.acting_arm_pnl_15min_usd)}
+                      {pnlCell(r.acting_arm_pnl_30min_usd)}
                     </tr>
                   );
                 })}
@@ -270,13 +283,24 @@ export function MemoryStrip() {
 }
 
 /** Same-ticker buy/sell direction-change count per arm today.
- * 2+ flips surfaces whipsaw patterns the postmortem catches. */
+ * Shows single-flip reversals (BS/SB) so mid-session churn surfaces;
+ * EOD postmortem narrows to 2+ for the real whipsaw stories.
+ * Columns are click-sortable: click a header once for descending,
+ * again for ascending; click a different header to switch key. */
+type WhipsawSortKey = "arm" | "ticker" | "flips" | "n_orders" | "realized_pnl_usd";
+
 export function WhipsawTable() {
   const { data } = useSWR<WhipsawsResp>(
-    "/api/experiment/whipsaws",
+    "/api/experiment/whipsaws?min_flips=1",
     fetcher,
     { refreshInterval: 60_000 },
   );
+  const [sortKey, setSortKey] = useState<WhipsawSortKey>("flips");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const toggleSort = (k: WhipsawSortKey) => {
+    if (k === sortKey) setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    else { setSortKey(k); setSortDir("desc"); }
+  };
   if (!data || data.rows.length === 0) {
     return (
       <Card>
@@ -289,6 +313,33 @@ export function WhipsawTable() {
       </Card>
     );
   }
+  const sorted = [...data.rows].sort((a, b) => {
+    const av = a[sortKey as keyof typeof a];
+    const bv = b[sortKey as keyof typeof b];
+    if (typeof av === "number" && typeof bv === "number") {
+      return sortDir === "desc" ? bv - av : av - bv;
+    }
+    const as = String(av ?? ""), bs = String(bv ?? "");
+    return sortDir === "desc" ? bs.localeCompare(as) : as.localeCompare(bs);
+  });
+  const Header = ({ k, label, align }: {
+    k: WhipsawSortKey; label: string; align: "left" | "right";
+  }) => {
+    const active = sortKey === k;
+    const arrow = !active ? "" : sortDir === "desc" ? " ▼" : " ▲";
+    return (
+      <th
+        className={cn(
+          "cursor-pointer select-none font-normal hover:text-foreground",
+          align === "left" ? "text-left" : "text-right",
+          active ? "text-foreground" : "text-muted-foreground",
+        )}
+        onClick={() => toggleSort(k)}
+      >
+        {label}{arrow}
+      </th>
+    );
+  };
   return (
     <Card>
       <CardHeader className="pb-2">
@@ -297,28 +348,41 @@ export function WhipsawTable() {
       <CardContent>
         <table className="w-full text-xs">
           <thead>
-            <tr className="text-muted-foreground">
-              <th className="text-left font-normal">arm</th>
-              <th className="text-left font-normal">ticker</th>
-              <th className="text-right font-normal">flips</th>
-              <th className="text-right font-normal">orders</th>
-              <th className="text-left font-normal pl-2">pattern</th>
+            <tr>
+              <Header k="arm" label="arm" align="left" />
+              <Header k="ticker" label="ticker" align="left" />
+              <Header k="flips" label="flips" align="right" />
+              <Header k="n_orders" label="orders" align="right" />
+              <th className="text-left font-normal pl-2 text-muted-foreground">
+                pattern
+              </th>
+              <Header k="realized_pnl_usd" label="realized $" align="right" />
             </tr>
           </thead>
           <tbody>
-            {data.rows.slice(0, 15).map((r) => (
-              <tr key={`${r.arm}-${r.ticker}`} className="border-t border-border/40">
-                <td className="py-1 font-mono" style={{ color: armColor(r.arm) }}>
-                  {r.arm}
-                </td>
-                <td className="py-1 font-mono">{r.ticker}</td>
-                <td className="py-1 text-right tabular-nums">{r.flips}</td>
-                <td className="py-1 text-right tabular-nums">{r.n_orders}</td>
-                <td className="py-1 pl-2 font-mono text-muted-foreground">
-                  {r.pattern}
-                </td>
-              </tr>
-            ))}
+            {sorted.slice(0, 15).map((r) => {
+              const pnl = r.realized_pnl_usd;
+              return (
+                <tr key={`${r.arm}-${r.ticker}`} className="border-t border-border/40">
+                  <td className="py-1 font-mono" style={{ color: armColor(r.arm) }}>
+                    {r.arm}
+                  </td>
+                  <td className="py-1 font-mono">{r.ticker}</td>
+                  <td className="py-1 text-right tabular-nums">{r.flips}</td>
+                  <td className="py-1 text-right tabular-nums">{r.n_orders}</td>
+                  <td className="py-1 pl-2 font-mono text-muted-foreground">
+                    {r.pattern}
+                  </td>
+                  <td className={cn(
+                    "py-1 pl-2 text-right tabular-nums font-mono",
+                    pnl == null ? "text-muted-foreground"
+                      : pnl > 0 ? "text-success" : pnl < 0 ? "text-danger" : "",
+                  )}>
+                    {pnl == null ? "–" : usd(pnl)}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </CardContent>

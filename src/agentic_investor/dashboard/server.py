@@ -245,6 +245,7 @@ def create_app(
         lifespan=_lifespan,
     )
     app.state.experiment = experiment  # None => legacy single-arm mode
+    app.state._div_last_fp = 0.0
     # Dev-mode CORS so `npm run dev` on :5173 can hit the API on :8000.
     app.add_middleware(
         CORSMiddleware,
@@ -912,14 +913,47 @@ def create_app(
     def experiment_divergences(date_str: str | None = None,
                                limit: int = 50) -> dict:
         """Today's gate divergences + aggregate stats. Reads the JSONL
-        the EOD workflow writes; falls back to synthesising from the
-        log if the file isn't there yet (mid-session case)."""
+        gate_divergences.py writes; regenerates it mid-session if it's
+        missing or stale (>60s old) so the live view stays fresh. The
+        EOD run later adds forward-P&L enrichment to the same file."""
         import json as _json
+        import subprocess as _sp
+        import sys as _sys
+        import time as _time
         from datetime import date as _date
 
         day = date_str or _date.today().isoformat()
+        today = _date.today().isoformat()
         path = (Path(__file__).resolve().parents[3]
                 / "out" / "analytics" / f"gate_divergences_{day}.jsonl")
+        if day == today:
+            now_t = _time.time()
+            # Single async / fire-and-forget regen with --with-forward-pnl
+            # on a 90s cadence. The script takes 30-60s because it hits
+            # Alpaca bar data for each divergence, but we never block
+            # the request. We always run with --with-forward-pnl so the
+            # written JSONL always has ticker + pnl columns - never a
+            # stripped-down version that would make the UI flash empty.
+            # Use the project's venv python explicitly - the dashboard
+            # itself may be launched by uv's system python which lacks
+            # alpaca-py; if that python runs the script, the fetcher
+            # fails to init and the JSONL comes out without forward-pnl.
+            last_fp = app.state._div_last_fp  # type: ignore[attr-defined]
+            if (not path.exists()) or now_t - last_fp > 90:
+                try:
+                    repo_root = Path(__file__).resolve().parents[3]
+                    venv_py = repo_root / ".venv" / "Scripts" / "python.exe"
+                    py = str(venv_py) if venv_py.exists() else _sys.executable
+                    _sp.Popen(
+                        [py,
+                         str(repo_root / "scripts" / "gate_divergences.py"),
+                         "--with-forward-pnl"],
+                        stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                        cwd=str(repo_root),
+                    )
+                    app.state._div_last_fp = now_t  # type: ignore[attr-defined]
+                except OSError:
+                    pass
         rows: list[dict] = []
         if path.exists():
             with path.open(encoding="utf-8") as f:
@@ -934,17 +968,26 @@ def create_app(
         rows.sort(key=lambda r: r.get("ts", ""), reverse=True)
         b_fires = sum(1 for r in rows if r.get("acting_arm") == "B")
         c_fires = sum(1 for r in rows if r.get("acting_arm") == "C")
-        with_effect = [r for r in rows
-                       if r.get("acting_arm_pnl_15min_usd") is not None]
-        net_effect = sum(r.get("acting_arm_pnl_15min_usd") or 0.0
-                         for r in with_effect)
+
+        def _agg(window_min: int) -> tuple[int, float]:
+            key = f"acting_arm_pnl_{window_min}min_usd"
+            scored = [r.get(key) for r in rows if r.get(key) is not None]
+            return len(scored), round(sum(scored), 2)  # type: ignore[arg-type]
+
+        n5, net5 = _agg(5)
+        n15, net15 = _agg(15)
+        n30, net30 = _agg(30)
         return {
             "date": day,
             "total": len(rows),
             "b_fires_c_abstains": b_fires,
             "c_fires_b_abstains": c_fires,
-            "with_forward_pnl": len(with_effect),
-            "net_forward_pnl_usd": round(net_effect, 2),
+            "with_forward_pnl": n15,
+            "net_forward_pnl_usd": net15,
+            "with_forward_pnl_5min": n5,
+            "net_forward_pnl_5min_usd": net5,
+            "with_forward_pnl_30min": n30,
+            "net_forward_pnl_30min_usd": net30,
             "rows": rows[:limit],
         }
 
@@ -982,48 +1025,193 @@ def create_app(
         return {"date": day, "arms": sorted(latest.values(),
                                             key=lambda a: a["arm"])}
 
-    @app.get("/api/experiment/whipsaws")
-    def experiment_whipsaws(date_str: str | None = None,
-                            min_flips: int = 2) -> dict:
-        """Count same-ticker buy/sell direction changes per arm per
-        day. A whipsaw = adjacent orders on the same ticker with
-        opposite sides. 2+ flips surfaces today's CVX / AMGN stories."""
-        import re as _re
+    @app.get("/api/experiment/compare/benchmark")
+    def experiment_compare_benchmark(
+        symbol: str = "SPY", period: str = "1d",
+    ) -> dict:
+        """Benchmark price series (via yfinance), normalised to %
+        change from the first bar in the window. Rendered as a dashed
+        overlay on the compare chart so arm lines can be read against
+        the market, not just against the session open. yfinance beats
+        Alpaca here because the dashboard sometimes runs on the uv
+        system python which doesn't have alpaca-py installed."""
+        sym = (symbol or "SPY").upper()
+        cutoff = _period_cutoff(period)
+        try:
+            import yfinance as yf
+            # Map our period vocab to yfinance's. 1d wants 1-min bars
+            # for a clean intraday line; 3d/1w get 5-min to keep the
+            # payload small; monthly+ falls through to native with
+            # hourly/daily. yfinance has no "3d", so 3d -> 5d.
+            if period == "1d":
+                yf_period, yf_interval = "1d", "1m"
+            elif period in ("3d", "1w"):
+                yf_period, yf_interval = "5d", "5m"
+            elif period in ("1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"):
+                yf_period, yf_interval = period, "1h" if period in ("1mo", "3mo") else "1d"
+            else:
+                yf_period, yf_interval = "1d", "1m"
+            df = yf.Ticker(sym).history(
+                period=yf_period, interval=yf_interval, auto_adjust=False,
+            )
+            if df is None or df.empty:
+                return {"symbol": sym, "period": period, "points": []}
+            # Clip to >= cutoff (yfinance returns the full regular-day
+            # window, which overshoots our session-open cutoff).
+            idx = df.index.tz_convert("UTC") if df.index.tz is not None else df.index
+            mask = idx >= cutoff
+            df = df.loc[mask]
+            if df.empty:
+                return {"symbol": sym, "period": period, "points": []}
+            baseline = float(df["Close"].iloc[0])
+            if baseline <= 0:
+                return {"symbol": sym, "period": period, "points": []}
+            points = []
+            for ts, close in zip(df.index, df["Close"], strict=False):
+                try:
+                    iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+                except Exception:  # noqa: BLE001
+                    iso = str(ts)
+                points.append({"ts": iso,
+                               "pct": (float(close) / baseline - 1) * 100})
+            return {"symbol": sym, "period": period, "points": points,
+                    "baseline": baseline}
+        except Exception as e:  # noqa: BLE001
+            return {"symbol": sym, "period": period, "points": [],
+                    "error": str(e)}
+
+    @app.get("/api/experiment/compare/orders")
+    def experiment_compare_orders(date_str: str | None = None) -> dict:
+        """Today's filled orders across all arms, flat list. Used by
+        the compare equity chart to pin buy/sell markers at the exact
+        timestamp an order happened. Reads each arm's paper_orders
+        SQLite (same source as the whipsaws endpoint)."""
+        import sqlite3 as _sql
         from datetime import date as _date
 
         day = date_str or _date.today().isoformat()
-        log_path = (Path(__file__).resolve().parents[3]
-                    / "out" / "logs" / "experiment.out")
-        if not log_path.exists():
-            return {"date": day, "rows": []}
-        order_re = _re.compile(
-            r"\[([ABC])\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
-            r"\[order_submitted\] ticker=([A-Z][A-Z0-9.\-]+) side=(buy|sell)"
-        )
-        # arm -> ticker -> list[side], in time order
-        trail: dict[str, dict[str, list[str]]] = {}
-        with log_path.open(encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                m = order_re.search(line)
-                if not m:
-                    continue
-                arm, _, ticker, side = m.groups()
-                trail.setdefault(arm, {}).setdefault(ticker, []).append(side)
+        root = Path(__file__).resolve().parents[3]
+        exp_dir = root / "out" / "experiments" / "reasoning-quality"
+        orders: list[dict] = []
+        for arm in ("A", "B", "C"):
+            db = exp_dir / f"{arm}.db"
+            if not db.exists():
+                continue
+            try:
+                conn = _sql.connect(str(db))
+                rows = conn.execute(
+                    "SELECT ticker, side, qty, filled_avg_price, submitted_at "
+                    "FROM paper_orders "
+                    "WHERE status='filled' "
+                    "AND substr(submitted_at,1,10)=? "
+                    "ORDER BY submitted_at ASC",
+                    (day,),
+                ).fetchall()
+                conn.close()
+            except _sql.Error:
+                continue
+            for t, side, qty, px, sub in rows:
+                orders.append({
+                    "arm_id": arm, "ticker": t, "side": side,
+                    "qty": float(qty) if qty else 0.0,
+                    "price": float(px) if px else None,
+                    "ts": sub,
+                })
+        orders.sort(key=lambda o: o["ts"])
+        return {"date": day, "orders": orders}
+
+    @app.get("/api/experiment/whipsaws")
+    def experiment_whipsaws(date_str: str | None = None,
+                            min_flips: int = 1) -> dict:
+        """Same-ticker buy/sell flips per arm today, with realized
+        FIFO P&L on the matched round-trip quantity. Pulls fills from
+        each arm's paper_orders SQLite - the live log doesn't carry
+        fill price. Default min_flips=1 so a single BS/SB reversal
+        shows up mid-session."""
+        import sqlite3 as _sql
+        from collections import deque
+        from datetime import date as _date
+
+        day = date_str or _date.today().isoformat()
+        root = Path(__file__).resolve().parents[3]
+        exp_dir = root / "out" / "experiments" / "reasoning-quality"
         rows: list[dict] = []
-        for arm, by_ticker in trail.items():
-            for ticker, sides in by_ticker.items():
+        for arm in ("A", "B", "C"):
+            db = exp_dir / f"{arm}.db"
+            if not db.exists():
+                continue
+            try:
+                conn = _sql.connect(str(db))
+                fills = conn.execute(
+                    "SELECT ticker, side, qty, filled_avg_price, submitted_at "
+                    "FROM paper_orders "
+                    "WHERE status='filled' "
+                    "AND substr(submitted_at,1,10)=? "
+                    "ORDER BY submitted_at ASC",
+                    (day,),
+                ).fetchall()
+                conn.close()
+            except _sql.Error:
+                continue
+            by_ticker: dict[str, list[tuple]] = {}
+            for t, side, qty, px, _sub in fills:
+                if px is None or qty is None:
+                    continue
+                by_ticker.setdefault(t, []).append(
+                    (side, float(qty), float(px))
+                )
+            for ticker, orders in by_ticker.items():
+                sides = [o[0] for o in orders]
                 flips = sum(1 for i in range(1, len(sides))
                             if sides[i] != sides[i - 1])
-                if flips >= min_flips:
-                    rows.append({
-                        "arm": arm, "ticker": ticker,
-                        "flips": flips,
-                        "n_orders": len(sides),
-                        "pattern": "".join(
-                            "B" if s == "buy" else "S" for s in sides
-                        ),
-                    })
-        rows.sort(key=lambda r: (-r["flips"], r["arm"], r["ticker"]))
+                if flips < min_flips:
+                    continue
+                # FIFO match on the opposite-direction lots. Each closing
+                # fill eats from the oldest open lot; realized P&L on
+                # that chunk = (sell_px - buy_px) * matched_qty.
+                longs: deque = deque()
+                shorts: deque = deque()
+                realized = 0.0
+                for side, qty, px in orders:
+                    if side == "buy":
+                        q = qty
+                        while q > 0 and shorts:
+                            s_qty, s_px = shorts[0]
+                            m = min(q, s_qty)
+                            realized += (s_px - px) * m
+                            q -= m
+                            s_qty -= m
+                            if s_qty <= 1e-9:
+                                shorts.popleft()
+                            else:
+                                shorts[0] = (s_qty, s_px)
+                        if q > 0:
+                            longs.append((q, px))
+                    else:
+                        q = qty
+                        while q > 0 and longs:
+                            l_qty, l_px = longs[0]
+                            m = min(q, l_qty)
+                            realized += (px - l_px) * m
+                            q -= m
+                            l_qty -= m
+                            if l_qty <= 1e-9:
+                                longs.popleft()
+                            else:
+                                longs[0] = (l_qty, l_px)
+                        if q > 0:
+                            shorts.append((q, px))
+                rows.append({
+                    "arm": arm, "ticker": ticker,
+                    "flips": flips,
+                    "n_orders": len(orders),
+                    "pattern": "".join(
+                        "B" if s == "buy" else "S" for s in sides
+                    ),
+                    "realized_pnl_usd": round(realized, 2),
+                })
+        rows.sort(key=lambda r: (-r["flips"], -abs(r["realized_pnl_usd"]),
+                                 r["arm"], r["ticker"]))
         return {"date": day, "rows": rows}
 
     @app.get("/api/experiment/jev-latency")

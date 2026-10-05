@@ -1,17 +1,21 @@
 import useSWR from "swr";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
+  Brush,
   CartesianGrid,
+  ComposedChart,
   Legend,
   Line,
-  LineChart,
   ResponsiveContainer,
+  Scatter,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
 import type {
+  BenchmarkResp,
   CompareEquityResp,
+  CompareOrdersResp,
   CompareSummaryResp,
   NewsReactionsResp,
 } from "@/lib/api";
@@ -37,6 +41,233 @@ function fmtUsd(n: number | undefined): string {
   })}`;
 }
 
+type MarkerPayload = {
+  side: "buy" | "sell" | "both";
+  orders: { ticker: string; side: "buy" | "sell"; qty: number }[];
+};
+
+type TooltipItem = {
+  dataKey?: string | number;
+  name?: string;
+  value?: number | string | null;
+  color?: string;
+  payload?: Partial<MarkerPayload> & { ts?: number };
+};
+
+function CompareTooltip({ active, payload, label }: {
+  active?: boolean;
+  payload?: TooltipItem[];
+  label?: number | string;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const lines: { name: string; value: number; color: string }[] = [];
+  const markers: { color: string; arm: string; mp: MarkerPayload }[] = [];
+  let rowTs: number | undefined;
+  for (const p of payload) {
+    const row = p.payload as Record<string, unknown> | undefined;
+    if (row && typeof row.ts === "number") rowTs = row.ts;
+    const key = typeof p.dataKey === "string" ? p.dataKey : "";
+    const name = typeof p.name === "string" ? p.name : "";
+    // Hard reject any payload entry tied to the ts axis itself. A
+    // Recharts quirk can emit a `dataKey="ts"` entry from the XAxis
+    // registration, which would otherwise render as a huge number.
+    if (key === "ts" || name === "ts") continue;
+    // Scatter dataKeys look like "A_marker_y" / "B_marker_y" etc.
+    const mMatch = key.match(/^(.+)_marker_y$/);
+    if (mMatch && row) {
+      const marker = row[`${mMatch[1]}_marker`] as MarkerPayload | null | undefined;
+      if (marker && Array.isArray(marker.orders) && marker.orders.length > 0) {
+        markers.push({
+          color: p.color ?? "#64748b",
+          arm: mMatch[1],
+          mp: marker,
+        });
+      }
+      continue;
+    }
+    // Only accept named line entries whose value is a non-giant number
+    // (an arm's pct is realistically within [-50, +50]; anything larger
+    // is a stray ts leaking through).
+    if (typeof p.value === "number" && name && Math.abs(p.value) < 1e6) {
+      lines.push({ name, value: p.value, color: p.color ?? "#64748b" });
+    }
+  }
+  if (lines.length === 0 && markers.length === 0) return null;
+  const whenMs = typeof rowTs === "number"
+    ? rowTs
+    : typeof label === "number"
+      ? label
+      : typeof label === "string" ? Number(label) : undefined;
+  return (
+    <div className="rounded border border-border/60 bg-background/95 p-2 text-xs shadow-lg min-w-[180px]">
+      {whenMs && Number.isFinite(whenMs) ? (
+        <div className="mb-1 text-muted-foreground">
+          {new Date(whenMs).toLocaleTimeString()}
+        </div>
+      ) : null}
+      {lines.length > 0 && (
+        <div className="space-y-0.5">
+          {lines.map((h, i) => (
+            <div key={`l-${i}`} className="flex items-center gap-2">
+              <span className="size-2 rounded-full" style={{ backgroundColor: h.color }} />
+              <span className="w-14">{h.name}</span>
+              <span className={cn(
+                "font-mono tabular-nums",
+                h.value > 0 ? "text-success" : h.value < 0 ? "text-danger" : "",
+              )}>
+                {`${h.value >= 0 ? "+" : ""}${h.value.toFixed(3)}%`}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {markers.map((m, i) => (
+        <div key={`m-${i}`} className="mt-2 border-t border-border/40 pt-1">
+          <div className="font-medium" style={{ color: m.color }}>
+            arm {m.arm} · {m.mp.orders.length} order{m.mp.orders.length === 1 ? "" : "s"}
+          </div>
+          {m.mp.orders.map((o, j) => (
+            <div key={j} className="flex gap-2 font-mono tabular-nums">
+              <span className={o.side === "buy" ? "text-success" : "text-danger"}>
+                {o.side === "buy" ? "▲ BUY " : "▼ SELL"}
+              </span>
+              <span>{o.ticker}</span>
+              <span className="text-muted-foreground">× {o.qty.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PerArmSummaryCard({
+  summary, spyPct,
+}: {
+  summary: CompareSummaryResp | undefined;
+  spyPct: number | null;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">Per-arm summary</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm [&_th]:px-3 [&_th]:whitespace-nowrap [&_td]:px-3 [&_th:first-child]:pl-0 [&_td:first-child]:pl-0 [&_th:last-child]:pr-0 [&_td:last-child]:pr-0">
+            <thead className="text-xs uppercase text-muted-foreground">
+              <tr className="border-b border-border/60">
+                <th className="py-2 text-left">arm</th>
+                <th className="py-2 text-left">account</th>
+                <th className="py-2 text-right">equity</th>
+                <th className="py-2 text-right">Δ $</th>
+                <th className="py-2 text-right">Δ %</th>
+                <th className="py-2 text-right" title={
+                  spyPct !== null
+                    ? `SPY today: ${spyPct >= 0 ? "+" : ""}${spyPct.toFixed(3)}%`
+                    : "SPY benchmark pending"
+                }>Δ vs SPY</th>
+                <th className="py-2 text-right">cash %</th>
+                <th className="py-2 text-right">pos</th>
+                <th className="py-2 text-right">orders</th>
+                <th className="py-2 text-right">turnover $</th>
+                <th className="py-2 text-right">regen $ (5-avg)</th>
+                <th className="py-2 text-right">cache %</th>
+                <th className="py-2 text-left">held</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(summary?.arms ?? []).map((row, i) => {
+                const dPos = row.delta_dollars !== undefined && row.delta_dollars >= 0;
+                return (
+                  <tr key={row.arm_id} className="border-b border-border/40">
+                    <td className="py-2 font-medium">
+                      <span
+                        className="inline-block size-2 rounded-full"
+                        style={{ backgroundColor: ARM_COLORS[i % ARM_COLORS.length] }}
+                      />
+                      <span className="ml-2">{row.arm_id}</span>
+                    </td>
+                    <td className="py-2 text-muted-foreground">{row.account}</td>
+                    <td className="py-2 text-right tabular-nums">{fmtUsd(row.equity)}</td>
+                    <td className={cn(
+                      "py-2 text-right tabular-nums",
+                      row.delta_dollars === undefined ? "text-muted-foreground"
+                        : dPos ? "text-success" : "text-danger",
+                    )}>
+                      {row.delta_dollars === undefined ? "-"
+                        : `${dPos ? "+" : ""}${fmtUsd(row.delta_dollars)}`}
+                    </td>
+                    <td className={cn(
+                      "py-2 text-right tabular-nums",
+                      row.delta_pct === undefined ? "text-muted-foreground"
+                        : dPos ? "text-success" : "text-danger",
+                    )}>
+                      {row.delta_pct === undefined ? "-"
+                        : `${dPos ? "+" : ""}${row.delta_pct.toFixed(3)}%`}
+                    </td>
+                    <td className={cn(
+                      "py-2 text-right tabular-nums",
+                      row.delta_pct === undefined || spyPct === null
+                        ? "text-muted-foreground"
+                        : (row.delta_pct - spyPct) >= 0 ? "text-success" : "text-danger",
+                    )}>
+                      {row.delta_pct === undefined || spyPct === null ? "-"
+                        : `${(row.delta_pct - spyPct) >= 0 ? "+" : ""}${(row.delta_pct - spyPct).toFixed(3)}%`}
+                    </td>
+                    <td className="py-2 text-right tabular-nums">
+                      {row.cash_pct === undefined ? "-" : `${row.cash_pct.toFixed(1)}%`}
+                    </td>
+                    <td className="py-2 text-right tabular-nums">{row.positions_count ?? 0}</td>
+                    <td className="py-2 text-right tabular-nums">{row.n_orders ?? 0}</td>
+                    <td className="py-2 text-right tabular-nums">{fmtUsd(row.turnover)}</td>
+                    <td
+                      className="py-2 text-right tabular-nums text-muted-foreground"
+                      title={row.ticks !== undefined
+                        ? `total $${(row.regen_cost_total ?? 0).toFixed(4)} over ${row.ticks} ticks`
+                        : "no tick_cost data yet"}
+                    >
+                      {row.regen_cost_last5_avg === undefined ? "-"
+                        : `$${row.regen_cost_last5_avg.toFixed(4)}`}
+                    </td>
+                    <td className="py-2 text-right tabular-nums text-muted-foreground">
+                      {row.cache_hit_pct === undefined ? "-" : `${row.cache_hit_pct.toFixed(1)}%`}
+                    </td>
+                    <td className="py-2 text-xs">
+                      <div className="flex flex-wrap gap-1">
+                        {(row.positions ?? []).map((p) => (
+                          <span
+                            key={p.ticker}
+                            className={cn(
+                              "rounded bg-muted/50 px-1.5 py-0.5 font-medium tabular-nums",
+                              p.unrealized_pl_pct >= 0 ? "text-success" : "text-danger",
+                            )}
+                            title={`${p.ticker}: ${fmtUsd(p.market_value)} (${p.unrealized_pl_pct >= 0 ? "+" : ""}${p.unrealized_pl_pct.toFixed(2)}%)`}
+                          >
+                            {p.ticker}
+                          </span>
+                        ))}
+                        {(row.positions ?? []).length === 0 ? (
+                          <span className="text-muted-foreground">-</span>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {(summary?.arms ?? []).length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">
+              No arm data yet — waiting for the first snapshot from each arm.
+            </p>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
   const tf = TIMEFRAMES[timeframe];
   const { data: summary } = useSWR<CompareSummaryResp>(
@@ -57,6 +288,16 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
     fetcher,
     { refreshInterval: 15_000 },
   );
+  const { data: ordersResp } = useSWR<CompareOrdersResp>(
+    "/api/experiment/compare/orders",
+    fetcher,
+    { refreshInterval: 20_000 },
+  );
+  const { data: benchResp } = useSWR<BenchmarkResp>(
+    `/api/experiment/compare/benchmark?symbol=SPY&period=${tf.period}`,
+    fetcher,
+    { refreshInterval: 30_000 },
+  );
 
   // Map arm_id -> current live equity from summary. Used to append a
   // "now" tick to each arm's series so the line renders even with only
@@ -75,49 +316,87 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
     return m;
   }, [summary]);
 
+  const armIds = equity?.arms.map((a) => a.arm_id) ?? [];
+
+  // Brush zoom range. Null = full window. onChange reads ts values
+  // at the picked chartData indices and sets them as the explicit
+  // XAxis domain; without this plumbing Brush on a type="number"
+  // axis renders but doesn't actually zoom.
+  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
+
+  // Unified chart data: one row per unique ts (equity snapshot OR
+  // order bucket), with per-arm pct values AND per-arm marker fields
+  // on the SAME row. Keeping Line and Scatter on one `data` array
+  // fixes a Recharts quirk where Scatter with its own `data` prop
+  // can drift from Line's x-axis indexing - which was causing
+  // markers to visually snap to the latest chartData row's ts
+  // regardless of their actual order time.
   const chartData = useMemo(() => {
     if (!equity || equity.arms.length === 0) return [];
     const now = Date.now();
-    // Historically clipped the "1D" window to the browser's local
-    // midnight. That broke outside US timezones: for a viewer east
-    // of ET, local midnight falls DURING US market hours, so the
-    // clip would eat the first few hours of session data. Backend
-    // now filters "1D" to today's 9:30 ET open (see server.py
-    // _period_cutoff), so we just trust whatever points it returns.
-    // Normalize each arm to % change from its own baseline. Baseline is
-    // opening_equity from summary (session-open) if available, else the
-    // arm's first snapshot in the window. Always append a synthetic
-    // "now" point from the live equity so 1-snapshot arms still render.
-    const perArmNormalized: Record<string, { ts: number; pct: number }[]> = {};
+    type ArmSeries = { ts: number; pct: number }[];
+    type OrderItem = { ticker: string; side: "buy" | "sell"; qty: number };
+    type MarkerBucket = { side: "buy" | "sell" | "both"; orders: OrderItem[] };
+
+    const perArmNormalized: Record<string, ArmSeries> = {};
     for (const arm of equity.arms) {
       const live = liveByArm[arm.arm_id];
-      const inWindow = arm.points;
       const baseline =
-        live?.open ?? (inWindow.length > 0 ? inWindow[0].equity : null);
+        live?.open ?? (arm.points.length > 0 ? arm.points[0].equity : null);
       if (baseline === null || baseline <= 0) {
         perArmNormalized[arm.arm_id] = [];
         continue;
       }
-      const series = inWindow.map((p) => ({
+      const series: ArmSeries = arm.points.map((p) => ({
         ts: new Date(p.ts).getTime(),
         pct: (p.equity / baseline - 1) * 100,
       }));
       if (live) {
         const last = series[series.length - 1];
         const livePct = (live.equity / baseline - 1) * 100;
-        // Skip if a snapshot within the last 5s already reflects it
-        // (avoids a duplicate near-identical point).
         if (!last || now - last.ts > 5000) {
           series.push({ ts: now, pct: livePct });
         }
       }
       perArmNormalized[arm.arm_id] = series;
     }
-    const allTs = Array.from(new Set(
-      Object.values(perArmNormalized).flatMap((s) => s.map((p) => p.ts)),
-    )).sort((a, b) => a - b);
+
+    // Bucket orders by (arm, 2s window). One regen fires N orders
+    // in ~100ms, so bucket them into a single marker.
+    const BUCKET_MS = 2000;
+    const markersByArm: Record<string, Record<number, MarkerBucket>> = {};
+    if (ordersResp) {
+      for (const o of ordersResp.orders) {
+        const ots = new Date(o.ts).getTime();
+        const bts = Math.round(ots / BUCKET_MS) * BUCKET_MS;
+        const map = (markersByArm[o.arm_id] ||= {});
+        const b = map[bts];
+        if (b) {
+          b.orders.push({ ticker: o.ticker, side: o.side, qty: o.qty });
+          if (b.side !== o.side) b.side = "both";
+        } else {
+          map[bts] = {
+            side: o.side,
+            orders: [{ ticker: o.ticker, side: o.side, qty: o.qty }],
+          };
+        }
+      }
+    }
+
+    // SPY benchmark as a sorted series for last-value interpolation
+    // at each chartData row's ts. Rendered as a dashed line later.
+    const spySeries: { ts: number; pct: number }[] = (benchResp?.points ?? [])
+      .map((p) => ({ ts: new Date(p.ts).getTime(), pct: p.pct }))
+      .sort((a, b) => a.ts - b.ts);
+
+    const allTs = Array.from(new Set([
+      ...Object.values(perArmNormalized).flatMap((s) => s.map((p) => p.ts)),
+      ...Object.values(markersByArm).flatMap((m) => Object.keys(m).map(Number)),
+      now,
+    ])).sort((a, b) => a - b);
+
     return allTs.map((ts) => {
-      const row: Record<string, number | string | null> = { ts };
+      const row: Record<string, number | string | MarkerBucket | null> = { ts };
       for (const [armId, series] of Object.entries(perArmNormalized)) {
         let val: number | null = null;
         for (const p of series) {
@@ -125,44 +404,60 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
           else break;
         }
         row[armId] = val;
+        const marker = markersByArm[armId]?.[ts];
+        // Marker Y is this arm's pct AT this ts (so the marker sits
+        // on the line). Null when no order for this arm at this ts.
+        row[`${armId}_marker_y`] = marker && val !== null ? val : null;
+        row[`${armId}_marker`] = marker ?? null;
       }
+      let spy: number | null = null;
+      for (const p of spySeries) {
+        if (p.ts <= ts) spy = p.pct;
+        else break;
+      }
+      row.SPY = spy;
       return row;
     });
-  }, [equity, liveByArm]);
-
-  const armIds = equity?.arms.map((a) => a.arm_id) ?? [];
+  }, [equity, liveByArm, ordersResp, benchResp]);
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-4 lg:grid-cols-2">
-        <SignificanceTile />
-        <MemoryStrip />
-      </div>
-      <DivergenceTile />
-      <div className="grid gap-4 lg:grid-cols-2">
-        <WhipsawTable />
-        <GateLatencyChart />
-      </div>
+      <PerArmSummaryCard summary={summary} spyPct={(() => {
+        const pts = benchResp?.points ?? [];
+        return pts.length > 0 ? pts[pts.length - 1].pct : null;
+      })()} />
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm">
-            Experiment comparison
-            {summary ? (
-              <span className="ml-2 text-xs font-normal text-muted-foreground">
-                {summary.experiment} · {summary.arms.length} arms
-              </span>
+          <CardTitle className="text-sm flex items-center justify-between">
+            <span>
+              Experiment comparison
+              {summary ? (
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  {summary.experiment} · {summary.arms.length} arms
+                </span>
+              ) : null}
+            </span>
+            {zoomRange ? (
+              <button
+                type="button"
+                onClick={() => setZoomRange(null)}
+                className="text-xs font-normal text-primary hover:underline"
+              >
+                reset zoom
+              </button>
             ) : null}
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="h-[320px] w-full">
+          <div className="h-[380px] w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartData}>
+              <ComposedChart data={chartData}>
                 <CartesianGrid stroke="#22252b" strokeDasharray="3 3" />
                 <XAxis
                   dataKey="ts"
                   type="number"
-                  domain={["auto", "auto"]}
+                  allowDataOverflow
+                  domain={zoomRange ?? ["auto", "auto"]}
                   scale="time"
                   tickFormatter={(t) =>
                     new Date(t as number).toLocaleTimeString([], {
@@ -179,19 +474,39 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
                   domain={["auto", "auto"]}
                 />
                 <Tooltip
-                  labelFormatter={(t) => new Date(t as number).toLocaleString()}
-                  formatter={(v) =>
-                    v === null
-                      ? "-"
-                      : `${(v as number).toFixed(3)}%`
-                  }
-                  contentStyle={{
-                    background: "#0b0d10",
-                    border: "1px solid #22252b",
-                    fontSize: 12,
-                  }}
+                  content={<CompareTooltip />}
+                  cursor={{ stroke: "#64748b", strokeDasharray: "3 3", strokeWidth: 1 }}
+                  wrapperStyle={{ outline: "none" }}
+                  isAnimationActive={false}
                 />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
+                <Brush
+                  dataKey="ts"
+                  height={22}
+                  travellerWidth={8}
+                  stroke="#64748b"
+                  fill="#0b0d10"
+                  tickFormatter={(t) =>
+                    new Date(t as number).toLocaleTimeString([], {
+                      hour: "2-digit", minute: "2-digit",
+                    })
+                  }
+                  onChange={(range: { startIndex?: number; endIndex?: number }) => {
+                    if (range.startIndex === undefined
+                        || range.endIndex === undefined
+                        || chartData.length === 0) return;
+                    const sIdx = Math.max(0, Math.min(range.startIndex, chartData.length - 1));
+                    const eIdx = Math.max(0, Math.min(range.endIndex, chartData.length - 1));
+                    const s = chartData[sIdx]?.ts;
+                    const e = chartData[eIdx]?.ts;
+                    if (typeof s === "number" && typeof e === "number"
+                        && s < e && (sIdx > 0 || eIdx < chartData.length - 1)) {
+                      setZoomRange([s, e]);
+                    } else {
+                      setZoomRange(null);
+                    }
+                  }}
+                />
                 {armIds.map((id, i) => (
                   <Line
                     key={id}
@@ -204,149 +519,76 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
                     name={`arm ${id}`}
                   />
                 ))}
-              </LineChart>
+                <Line
+                  type="monotone"
+                  dataKey="SPY"
+                  stroke="#94a3b8"
+                  strokeWidth={1.5}
+                  strokeDasharray="4 3"
+                  dot={false}
+                  connectNulls
+                  name="SPY"
+                  isAnimationActive={false}
+                />
+                {armIds.map((id, i) => {
+                  const color = ARM_COLORS[i % ARM_COLORS.length];
+                  return (
+                    <Scatter
+                      key={`sc-${id}`}
+                      dataKey={`${id}_marker_y`}
+                      fill={color}
+                      stroke={color}
+                      name={`${id} orders`}
+                      legendType="none"
+                      isAnimationActive={false}
+                      shape={(props: {
+                        cx?: number; cy?: number;
+                        payload?: Record<string, unknown>;
+                      }) => {
+                        const { cx = 0, cy = 0, payload } = props;
+                        const marker = payload?.[`${id}_marker`] as
+                          { side: "buy" | "sell" | "both" } | null | undefined;
+                        if (!marker) return <g />;
+                        const side = marker.side;
+                        const r = 5;
+                        if (side === "both") {
+                          const d = `M${cx},${cy - r} L${cx + r},${cy} L${cx},${cy + r} L${cx - r},${cy} Z`;
+                          return <path d={d} fill={color} stroke={color} strokeWidth={1} />;
+                        }
+                        const buy = side === "buy";
+                        const d = buy
+                          ? `M${cx},${cy - r} L${cx + r},${cy + r} L${cx - r},${cy + r} Z`
+                          : `M${cx},${cy + r} L${cx + r},${cy - r} L${cx - r},${cy - r} Z`;
+                        return <path d={d} fill={color} stroke={color} strokeWidth={1} />;
+                      }}
+                    />
+                  );
+                })}
+              </ComposedChart>
             </ResponsiveContainer>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">
-            % change from each arm's first snapshot in the window. Same news
-            stream + same market prices flow to all arms; the spread is
-            purely the effect of the config diff.
+            % change from each arm's session-open baseline. Markers:
+            <span className="mx-1 font-mono">▲</span>buy,
+            <span className="mx-1 font-mono">▼</span>sell,
+            <span className="mx-1 font-mono">◆</span>mixed. Hover for
+            ticker × qty. Drag the handles on the slider below to zoom
+            into any window of the session.
           </p>
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm">Per-arm summary</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm [&_th]:px-3 [&_td]:px-3 [&_th:first-child]:pl-0 [&_td:first-child]:pl-0 [&_th:last-child]:pr-0 [&_td:last-child]:pr-0">
-              <thead className="text-xs uppercase text-muted-foreground">
-                <tr className="border-b border-border/60">
-                  <th className="py-2 text-left">arm</th>
-                  <th className="py-2 text-left">account</th>
-                  <th className="py-2 text-right">equity</th>
-                  <th className="py-2 text-right">Δ $</th>
-                  <th className="py-2 text-right">Δ %</th>
-                  <th className="py-2 text-right">cash %</th>
-                  <th className="py-2 text-right">pos</th>
-                  <th className="py-2 text-right">orders</th>
-                  <th className="py-2 text-right">turnover $</th>
-                  <th className="py-2 text-right">regen $ (5-avg)</th>
-                  <th className="py-2 text-right">cache %</th>
-                  <th className="py-2 text-left">held</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(summary?.arms ?? []).map((row, i) => {
-                  const dPos = row.delta_dollars !== undefined && row.delta_dollars >= 0;
-                  return (
-                  <tr key={row.arm_id} className="border-b border-border/40">
-                    <td className="py-2 font-medium">
-                      <span
-                        className={cn(
-                          "inline-block size-2 rounded-full",
-                        )}
-                        style={{
-                          backgroundColor: ARM_COLORS[i % ARM_COLORS.length],
-                        }}
-                      />
-                      <span className="ml-2">{row.arm_id}</span>
-                    </td>
-                    <td className="py-2 text-muted-foreground">{row.account}</td>
-                    <td className="py-2 text-right tabular-nums">
-                      {fmtUsd(row.equity)}
-                    </td>
-                    <td
-                      className={cn(
-                        "py-2 text-right tabular-nums",
-                        row.delta_dollars === undefined
-                          ? "text-muted-foreground"
-                          : dPos ? "text-success" : "text-danger",
-                      )}
-                    >
-                      {row.delta_dollars === undefined
-                        ? "-"
-                        : `${dPos ? "+" : ""}${fmtUsd(row.delta_dollars)}`}
-                    </td>
-                    <td
-                      className={cn(
-                        "py-2 text-right tabular-nums",
-                        row.delta_pct === undefined
-                          ? "text-muted-foreground"
-                          : dPos ? "text-success" : "text-danger",
-                      )}
-                    >
-                      {row.delta_pct === undefined
-                        ? "-"
-                        : `${dPos ? "+" : ""}${row.delta_pct.toFixed(3)}%`}
-                    </td>
-                    <td className="py-2 text-right tabular-nums">
-                      {row.cash_pct === undefined
-                        ? "-"
-                        : `${row.cash_pct.toFixed(1)}%`}
-                    </td>
-                    <td className="py-2 text-right tabular-nums">
-                      {row.positions_count ?? 0}
-                    </td>
-                    <td className="py-2 text-right tabular-nums">
-                      {row.n_orders ?? 0}
-                    </td>
-                    <td className="py-2 text-right tabular-nums">
-                      {fmtUsd(row.turnover)}
-                    </td>
-                    <td
-                      className="py-2 text-right tabular-nums text-muted-foreground"
-                      title={
-                        row.ticks !== undefined
-                          ? `total $${(row.regen_cost_total ?? 0).toFixed(4)} over ${row.ticks} ticks`
-                          : "no tick_cost data yet"
-                      }
-                    >
-                      {row.regen_cost_last5_avg === undefined
-                        ? "-"
-                        : `$${row.regen_cost_last5_avg.toFixed(4)}`}
-                    </td>
-                    <td className="py-2 text-right tabular-nums text-muted-foreground">
-                      {row.cache_hit_pct === undefined
-                        ? "-"
-                        : `${row.cache_hit_pct.toFixed(1)}%`}
-                    </td>
-                    <td className="py-2 text-xs">
-                      <div className="flex flex-wrap gap-1">
-                        {(row.positions ?? []).map((p) => (
-                          <span
-                            key={p.ticker}
-                            className={cn(
-                              "rounded bg-muted/50 px-1.5 py-0.5 font-medium tabular-nums",
-                              p.unrealized_pl_pct >= 0
-                                ? "text-success"
-                                : "text-danger",
-                            )}
-                            title={`${p.ticker}: ${fmtUsd(p.market_value)} (${p.unrealized_pl_pct >= 0 ? "+" : ""}${p.unrealized_pl_pct.toFixed(2)}%)`}
-                          >
-                            {p.ticker}
-                          </span>
-                        ))}
-                        {(row.positions ?? []).length === 0 ? (
-                          <span className="text-muted-foreground">-</span>
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-            {(summary?.arms ?? []).length === 0 ? (
-              <p className="py-8 text-center text-sm text-muted-foreground">
-                No arm data yet — waiting for the first snapshot from each arm.
-              </p>
-            ) : null}
-          </div>
-        </CardContent>
-      </Card>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <DivergenceTile />
+        <WhipsawTable />
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <SignificanceTile />
+        <MemoryStrip />
+      </div>
+
+      <GateLatencyChart />
 
       <Card>
         <CardHeader>

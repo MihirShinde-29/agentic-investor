@@ -205,6 +205,30 @@ export type CompareEquityResp = {
   arms: ArmEquitySeries[];
 };
 
+export type BenchmarkPoint = { ts: string; pct: number };
+
+export type BenchmarkResp = {
+  symbol: string;
+  period: string;
+  points: BenchmarkPoint[];
+  baseline?: number;
+  error?: string;
+};
+
+export type CompareOrder = {
+  arm_id: string;
+  ticker: string;
+  side: "buy" | "sell";
+  qty: number;
+  price: number | null;
+  ts: string;
+};
+
+export type CompareOrdersResp = {
+  date: string;
+  orders: CompareOrder[];
+};
+
 export type ReactionOrder = {
   ticker: string;
   side: "buy" | "sell" | string;
@@ -271,7 +295,9 @@ export type DivergenceRow = {
   acting_arm_order_count?: number;
   acting_arm_tickers?: string[];
   acting_arm_notional_usd?: number;
+  acting_arm_pnl_5min_usd?: number | null;
   acting_arm_pnl_15min_usd?: number | null;
+  acting_arm_pnl_30min_usd?: number | null;
 };
 
 export type DivergencesResp = {
@@ -281,6 +307,10 @@ export type DivergencesResp = {
   c_fires_b_abstains: number;
   with_forward_pnl: number;
   net_forward_pnl_usd: number;
+  with_forward_pnl_5min?: number;
+  net_forward_pnl_5min_usd?: number;
+  with_forward_pnl_30min?: number;
+  net_forward_pnl_30min_usd?: number;
   rows: DivergenceRow[];
 };
 
@@ -304,6 +334,7 @@ export type WhipsawRow = {
   flips: number;
   n_orders: number;
   pattern: string;
+  realized_pnl_usd?: number;
 };
 
 export type WhipsawsResp = {
