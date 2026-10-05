@@ -61,9 +61,12 @@ PAIR_WINDOW_SEC = 15.0
 # to the gate's regen. 5 min is the longest regen tail we see.
 ORDER_WINDOW_SEC = 300
 
-# How far forward from the gate we mark the price. 15 min is enough
-# to let a reaction develop without drifting into unrelated news.
+# How far forward from the gate we mark the price. Multiple windows:
+# 5m catches fast news reactions; 15m is the main "did this trade
+# work" line; 30m lets slower rotations develop. 15m stays the
+# primary number for net P&L totals and the dashboard default.
 FORWARD_WINDOW_MIN = 15
+EXTRA_FORWARD_WINDOWS_MIN = (5, 30)
 
 
 def _parse_events(path: Path, day: str) -> list[dict]:
@@ -179,10 +182,15 @@ class _BarFetcher:
         self._cache: dict[tuple[str, datetime], float | None] = {}
 
     def close_at(self, ticker: str, ts: datetime) -> float | None:
-        """Last 1-min bar close at or just before `ts` (US/Eastern-aware
-        timestamps the log uses). Returns None on miss or error."""
-        # Normalize to the minute - Alpaca 1Min bars start on the minute.
-        minute = ts.replace(second=0, microsecond=0)
+        """Last 1-min bar close at or just before `ts`. Accepts naive
+        timestamps as US/Eastern (that's what the arm log emits);
+        converts to UTC for the Alpaca call. Returns None on miss."""
+        import zoneinfo
+        et = zoneinfo.ZoneInfo("America/New_York")
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=et)
+        ts_utc = ts.astimezone(UTC)
+        minute = ts_utc.replace(second=0, microsecond=0)
         key = (ticker, minute)
         if key in self._cache:
             return self._cache[key]
@@ -194,8 +202,8 @@ class _BarFetcher:
             req = StockBarsRequest(
                 symbol_or_symbols=ticker,
                 timeframe=TimeFrame.Minute,
-                start=(minute - timedelta(minutes=2)).replace(tzinfo=UTC),
-                end=(minute + timedelta(minutes=2)).replace(tzinfo=UTC),
+                start=minute - timedelta(minutes=2),
+                end=minute + timedelta(minutes=2),
                 feed="iex",
             )
             resp = self._client.get_stock_bars(req)
@@ -204,12 +212,12 @@ class _BarFetcher:
                 self._cache[key] = None
                 return None
             # Pick the latest bar with timestamp <= minute+1 (so the bar
-            # that COVERS our target). Fall back to earliest if the
-            # exact bar is missing.
+            # that COVERS our target).
             match = None
+            cutoff = minute + timedelta(minutes=1)
             for b in bars:
-                b_min = b.timestamp.replace(tzinfo=UTC)
-                if b_min <= minute.replace(tzinfo=UTC) + timedelta(minutes=1):
+                b_min = b.timestamp if b.timestamp.tzinfo else b.timestamp.replace(tzinfo=UTC)
+                if b_min <= cutoff:
                     match = b
             price = float(match.close) if match is not None else None
             self._cache[key] = price
@@ -237,27 +245,34 @@ def _score_divergence(
     out["acting_arm_order_count"] = len(fired)
     out["acting_arm_tickers"] = sorted({o["ticker"] for o in fired})
     out["acting_arm_notional_usd"] = 0.0
-    out["acting_arm_pnl_15min_usd"] = None
+    windows = sorted({FORWARD_WINDOW_MIN, *EXTRA_FORWARD_WINDOWS_MIN})
+    for w in windows:
+        out[f"acting_arm_pnl_{w}min_usd"] = None
     if not fired or fetcher is None:
         return out
-    forward_ts = gate_ts + timedelta(minutes=FORWARD_WINDOW_MIN)
-    pnl = 0.0
+    pnl_by_window = {w: 0.0 for w in windows}
+    priced_by_window = {w: 0 for w in windows}
     notional = 0.0
-    priced = 0
     for o in fired:
         entry = fetcher.close_at(o["ticker"], gate_ts)
-        exit_ = fetcher.close_at(o["ticker"], forward_ts)
-        if entry is None or exit_ is None:
+        if entry is None:
             continue
+        notional += entry * o["qty"]
         # Buy wins when price rises (long exposure); sell wins when price
         # falls (short exposure or avoided drawdown on an exited long).
         direction = 1.0 if o["side"] == "buy" else -1.0
-        pnl += direction * (exit_ - entry) * o["qty"]
-        notional += entry * o["qty"]
-        priced += 1
+        for w in windows:
+            exit_ = fetcher.close_at(o["ticker"], gate_ts + timedelta(minutes=w))
+            if exit_ is None:
+                continue
+            pnl_by_window[w] += direction * (exit_ - entry) * o["qty"]
+            priced_by_window[w] += 1
     out["acting_arm_notional_usd"] = round(notional, 2)
-    out["acting_arm_priced_orders"] = priced
-    out["acting_arm_pnl_15min_usd"] = round(pnl, 2) if priced else None
+    out["acting_arm_priced_orders"] = priced_by_window[FORWARD_WINDOW_MIN]
+    for w in windows:
+        out[f"acting_arm_pnl_{w}min_usd"] = (
+            round(pnl_by_window[w], 2) if priced_by_window[w] else None
+        )
     return out
 
 
@@ -315,8 +330,14 @@ def main() -> int:
     else:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         out_path = OUT_DIR / f"gate_divergences_{day}.jsonl"
-        out_path.write_text("\n".join(lines) + ("\n" if lines else ""),
-                            encoding="utf-8")
+        # Write to a PID-suffixed tmp sibling then atomically replace.
+        # Prevents (a) the dashboard endpoint reading a half-written
+        # file mid-regen and (b) two concurrent writers clobbering each
+        # other's .tmp. os.replace is atomic on both POSIX and Windows.
+        tmp = out_path.with_suffix(f"{out_path.suffix}.{os.getpid()}.tmp")
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""),
+                       encoding="utf-8")
+        os.replace(tmp, out_path)
         print(f"wrote {len(lines)} divergences to {out_path}")
     return 0
 
