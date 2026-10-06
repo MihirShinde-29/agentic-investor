@@ -94,6 +94,11 @@ _DIST = Path(__file__).parent.parent.parent.parent / "dashboard" / "dist"
 # _ARM_SESSION_CACHE_TTL seconds since arms can (in principle) rotate
 # session dirs mid-run (e.g. streamer restart).
 _ARM_SESSION_DIRS: dict[str, tuple[Path, float]] = {}
+# arm_id -> (all today's dirs oldest-first, cached_at_epoch). Separate
+# from _ARM_SESSION_DIRS because that one tracks only the newest; this
+# one is what the history-replay readers want when the supervisor was
+# restarted mid-day.
+_ARM_SESSION_DIRS_ALL: dict[str, tuple[list[Path], float]] = {}
 _ARM_SESSION_CACHE_TTL = 60.0
 
 
@@ -133,25 +138,82 @@ def _resolve_arm_session_dir(arm_id: str) -> Path | None:
     return None
 
 
-def _tail_arm_session_events(arm_id: str, limit: int) -> list[dict]:
-    """Return the last `limit` events from arm's session.jsonl on disk."""
-    d = _resolve_arm_session_dir(arm_id)
-    if d is None:
+def _resolve_arm_session_dirs(arm_id: str) -> list[Path]:
+    """All of today's session dirs for arm_id, oldest-first.
+
+    Supervisor restarts spawn a fresh dir each time, so a day's events
+    for one arm can be split across several dirs. Readers that want the
+    full day (news-reactions, divergence history, hydration tail) need
+    all of them concatenated; only the live file-tail websocket wants
+    just the newest, which keeps using `_resolve_arm_session_dir`.
+    """
+    cached = _ARM_SESSION_DIRS_ALL.get(arm_id)
+    if cached and (time.time() - cached[1]) < _ARM_SESSION_CACHE_TTL:
+        if all(p.exists() for p in cached[0]):
+            return cached[0]
+    root = Path("out/sessions")
+    if not root.exists():
         return []
-    jl = d / "session.jsonl"
-    if not jl.exists():
+    from datetime import UTC as _UTC
+    from datetime import datetime as _dt
+    today_prefix = _dt.now(_UTC).date().isoformat()
+    hits: list[Path] = []
+    for d in sorted(root.iterdir(), key=lambda p: p.name):
+        if not d.name.startswith(today_prefix):
+            continue
+        jl = d / "session.jsonl"
+        if not jl.exists():
+            continue
+        # Match arm by directory suffix first (fast); fall back to
+        # peeking the first few lines if the naming convention changes.
+        matches = d.name.endswith(f"_{arm_id}")
+        if not matches:
+            try:
+                with jl.open("r", encoding="utf-8", errors="replace") as f:
+                    for _ in range(5):
+                        line = f.readline()
+                        if not line:
+                            break
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if row.get("arm_id") == arm_id:
+                            matches = True
+                            break
+            except OSError:
+                continue
+        if matches:
+            hits.append(d)
+    _ARM_SESSION_DIRS_ALL[arm_id] = (hits, time.time())
+    return hits
+
+
+def _tail_arm_session_events(arm_id: str, limit: int) -> list[dict]:
+    """Return the last `limit` events from arm's session.jsonl on disk.
+
+    Walks every session dir for this arm today (oldest-first) and keeps
+    the tail across the concatenation, so a supervisor restart doesn't
+    orphan the morning's events.
+    """
+    dirs = _resolve_arm_session_dirs(arm_id)
+    if not dirs:
         return []
     # deque(maxlen=limit) keeps only the tail without loading everything.
     buf: deque[dict] = deque(maxlen=limit)
-    try:
-        with jl.open("r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    buf.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        return []
+    for d in dirs:
+        jl = d / "session.jsonl"
+        if not jl.exists():
+            continue
+        try:
+            with jl.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        buf.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            continue
     return list(buf)
 
 
@@ -463,23 +525,27 @@ def create_app(
                 return None
 
         def _load_events(arm_id: str, wanted: set[str]) -> list[dict]:
-            d = _resolve_arm_session_dir(arm_id)
+            # Walk every session dir for this arm today (oldest-first)
+            # so a supervisor restart doesn't orphan the morning's news
+            # reactions into a stale dir the resolver skips.
             out: list[dict] = []
-            if d is None or not (d / "session.jsonl").exists():
-                return out
-            try:
-                with (d / "session.jsonl").open(
-                    "r", encoding="utf-8", errors="replace",
-                ) as f:
-                    for line in f:
-                        try:
-                            row = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if row.get("event") in wanted:
-                            out.append(row)
-            except OSError:
-                return []
+            for d in _resolve_arm_session_dirs(arm_id):
+                jl = d / "session.jsonl"
+                if not jl.exists():
+                    continue
+                try:
+                    with jl.open(
+                        "r", encoding="utf-8", errors="replace",
+                    ) as f:
+                        for line in f:
+                            try:
+                                row = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if row.get("event") in wanted:
+                                out.append(row)
+                except OSError:
+                    continue
             return out
 
         first_arm = exp.arms[0].arm_id
