@@ -360,7 +360,7 @@ export function WhipsawTable() {
             </tr>
           </thead>
           <tbody>
-            {sorted.slice(0, 15).map((r) => {
+            {sorted.map((r) => {
               const pnl = r.realized_pnl_usd;
               return (
                 <tr key={`${r.arm}-${r.ticker}`} className="border-t border-border/40">
