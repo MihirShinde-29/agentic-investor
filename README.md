@@ -154,15 +154,46 @@ uv run agentic-investor compare-allocators --auto --universe sp500_top50 --top-n
 # Run a live paper-loop (one arm, direct Alpaca):
 uv run agentic-investor paper-loop --auto --top-n 8 --regen-mode event
 
-# Run a multi-arm A/B experiment (supervisor spawns arms + buses + ml-service):
-uv run agentic-investor paper-experiment reasoning-quality \
+# Run a multi-arm A/B experiment (supervisor spawns arms + buses + ml-service).
+# The current live experiment is `features-v1` (9-arm, 2026-10-20 launch);
+# `reasoning-quality` is the prior 3-arm run kept around for replay.
+uv run agentic-investor paper-experiment features-v1 \
     --serve-dashboard --dashboard-port 8000 \
-    --paper-loop-args --auto --top-n 8 --regen-mode event
+    --paper-loop-args --auto --top-n 8 --regen-mode event \
+    --pre-market-lead-min 30
 
 # Deterministic replay of a recorded session (A/B a prompt change):
 AGENTIC_RECORD_TO=out/sessions/day5_A/    uv run agentic-investor paper-loop --once ...  # record
 AGENTIC_REPLAY_FROM=out/sessions/day5_A/  uv run agentic-investor paper-loop --once ...  # replay
 ```
+
+## features-v1 experiment (currently live)
+
+Nine Alpaca paper accounts running head-to-head since 2026-10-20.
+Each arm layers exactly one isolated signal on top of a Jev-materiality
+baseline (arm B) so pairwise P&L deltas stay interpretable:
+
+- **A**: pure finBERT control (no LLM gate, no feature additions)
+- **B**: Jev-materiality baseline; the anchor for arms C..I
+- **C**: verdict-feedback loop (M17 lite — the LLM sees WORKING /
+  WRONG / UNCLEAR / TOO-EARLY labels on its own recent decisions)
+- **D**: correlation-aware allocation (joint-exposure cap on
+  positively-correlated held pairs)
+- **E**: cross-model ensemble (gpt-4o-mini + Claude Haiku parallel,
+  blended with disagreement attenuation; $10/day cap)
+- **F**: post-earnings announcement drift (Finnhub earnings calendar;
+  linear decay 1.0→0.0 at day 30)
+- **G**: M10 regime agent (VIX + 10Y-2Y + 10Y-3M + Fed funds + BAA-AAA
+  spread + 11 SPDR sector RS → BULL/SIDEWAYS/BEAR/CRASH classifier)
+- **H**: fundamentals + catalyst (Finnhub /stock/metric + upcoming
+  earnings + insider transactions + SEC EDGAR filings listing)
+- **I**: social sentiment (xAI Grok X-native search + Google Trends;
+  four-quadrant divergence tag; $2/day xAI cap)
+
+Each arm's flag is in `experiments/features-v1.yaml`. Design notes +
+cost math + ablation story live in `docs/INTERVIEW_NOTES.md` B14.
+EOD reports include per-arm Brier-calibration + an LLM-as-judge
+commentary (gpt-4o grading gpt-4o-mini).
 
 ## Feature flags
 
@@ -268,8 +299,17 @@ Original agent-scope milestones:
 - [x] M8: live operating dashboard (FastAPI + WebSocket + Vite/React)
 - [x] M9: Langfuse + Docker + CI + eval-gate
 - [x] M10: Macro / regime agent + regime-aware allocation
-- [ ] M11: Fundamentals + Catalyst agents
-- [ ] M12: Social sentiment agent (Reddit + Google Trends)
+      (shipped twice: v1 as the universal baseline in `regime.py`,
+      v2 as the arm-G features-v1 classifier in `regime_agent.py`)
+- [x] M11: Fundamentals + Catalyst agents
+      (features-v1 arm H: Finnhub /stock/metric + /calendar/earnings
+      + /stock/insider-transactions + SEC EDGAR filings listing.
+      Full-text EDGAR RAG + HyDE deferred as a post-launch sprint;
+      see `docs/INTERVIEW_NOTES.md`)
+- [x] M12: Social sentiment agent
+      (features-v1 arm I: xAI Grok X-native search + pytrends
+      Google Trends composite with four-quadrant divergence tagger;
+      replaced the earlier Reddit PRAW plan)
 - [x] M13: A/B testing on live paper (parallel-arm experiment framework)
 - [x] M14: prompt & reasoning quality v2 (few-shot, CoT, self-consistency, cross-model ensemble)
 - [ ] M15: advanced RAG (cross-encoder rerank, hybrid BM25+semantic, query rewrite / HyDE)

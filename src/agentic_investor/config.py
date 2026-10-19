@@ -30,20 +30,25 @@ class Settings(BaseSettings):
     # Local embeddings, no API key required.
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
-    # HuggingFace token (optional — only needed for gated models like
+    # HuggingFace token (optional - only needed for gated models like
     # finBERT-tone variants). Falls back to anonymous access when unset.
     hf_token: str | None = None
 
-    # Finnhub (news augmentation + earnings calendar for arm F PEAD +
-    # fundamentals/catalysts for arm H). Free tier is 60 calls/min which
-    # is plenty for our cache-first access pattern.
+    # --- features-v1 external data providers ----------------------------
+    # All three were added for the 2026-10-20 9-arm launch. Each one
+    # drives a specific arm; the arm renders an empty block if the
+    # key is missing, so a partial-keys dev env still boots.
+
+    # Finnhub: arm F PEAD (earnings calendar) + arm H fundamentals &
+    # catalysts (/stock/metric, insider transactions). Free tier is
+    # 60 calls/min; our cache-first access pattern stays well under.
     finnhub_api_key: str | None = None
 
-    # xAI (Grok) — arm I social signal via native X access.
+    # xAI (Grok): arm I social sentiment via native X access.
     xai_api_key: str | None = None
 
-    # FRED (St. Louis Fed) — arm G M10 regime detector pulls yields,
-    # Fed funds, credit spreads from here.
+    # FRED (St. Louis Fed): arm G M10 regime detector (10Y/2Y/3M
+    # yields, Fed funds, BAA-AAA credit spread).
     fred_api_key: str | None = None
 
     # SEC EDGAR requires a descriptive User-Agent on every request.

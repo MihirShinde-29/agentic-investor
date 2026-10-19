@@ -110,7 +110,6 @@ def test_blend_single_sample_returns_input():
 def test_blend_preserves_triggering_news_ids():
     """A blended position carries the median-sample's news attribution
     so downstream order_submitted still joins to news IDs."""
-    e1 = 100_000.0
     a = Allocation(
         reasoning=None,
         portfolio_rationale="a",

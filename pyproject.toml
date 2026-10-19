@@ -88,3 +88,6 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "slow: tests that load real models or run long-horizon paper replays; skipped in normal CI",
+]

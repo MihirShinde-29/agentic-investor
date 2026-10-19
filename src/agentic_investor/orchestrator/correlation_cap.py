@@ -27,7 +27,7 @@ import math
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agentic_investor.orchestrator.state import Allocation, Position
+from agentic_investor.orchestrator.state import Allocation
 
 logger = logging.getLogger(__name__)
 

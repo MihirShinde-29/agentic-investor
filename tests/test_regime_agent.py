@@ -152,7 +152,6 @@ def test_fred_returns_none_without_key(monkeypatch):
 def test_fetch_fred_skips_dot_observations(monkeypatch):
     """FRED returns '.' on holidays - must skip to the next real print."""
     import json as _json
-    import io
 
     def _fake_urlopen(req, timeout=0):
         payload = {"observations": [

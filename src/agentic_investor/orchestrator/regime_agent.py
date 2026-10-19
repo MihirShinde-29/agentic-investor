@@ -153,7 +153,10 @@ def _fetch_fred(series: str, api_key: str) -> float | None:
         with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT_SEC) as r:  # noqa: S310
             payload = json.loads(r.read().decode("utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as e:
-        logger.debug("fred fetch failed for %s: %s", series, e)
+        # Promoted to warning on 2026-10-19 so a FRED outage surfaces
+        # in experiment.out; UNKNOWN regime labels alone are too easy
+        # to miss on a scan.
+        logger.warning("fred fetch failed for %s: %s", series, e)
         return None
     for obs in payload.get("observations", []) or []:
         v = obs.get("value")

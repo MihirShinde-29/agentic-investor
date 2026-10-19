@@ -90,6 +90,20 @@ mimetypes.add_type("image/svg+xml", ".svg")
 
 _DIST = Path(__file__).parent.parent.parent.parent / "dashboard" / "dist"
 
+
+def _read_spend_ledger(path: str) -> float:
+    """Dollar-spend ledger reader for the daily caps that back arms E
+    and I. Shape mirrors what social_signal / graph write: a JSON
+    object with a 'usd' field. Missing or malformed file -> 0.0 so
+    the status endpoint can't crash on a cold start."""
+    try:
+        p = Path(path)
+        if not p.exists():
+            return 0.0
+        return float(json.loads(p.read_text(encoding="utf-8")).get("usd", 0.0))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
 # arm_id -> (session_dir, cached_at_epoch). Refreshed lazily every
 # _ARM_SESSION_CACHE_TTL seconds since arms can (in principle) rotate
 # session dirs mid-run (e.g. streamer restart).
@@ -355,6 +369,89 @@ def create_app(
     @app.get("/api/health")
     def health() -> dict:
         return {"status": "ok"}
+
+    @app.get("/api/experiment/status")
+    def experiment_status() -> dict:
+        """Per-arm liveness + cache snapshot. Lets me glance at a URL
+        on Monday morning instead of grepping experiment.out for every
+        arm. Each per-arm block:
+          - last_snapshot_ts, last_order_ts: freshest timestamps the
+            paper SQLite file knows about (None if arm hasn't fired
+            yet this run)
+          - n_snapshots_today, n_orders_today
+          - cache_counts: how many fresh daily cache files landed per
+            signal source (PEAD / correlation / regime / fundamentals
+            / social). Zero across the board = cold start; dropping to
+            zero mid-day = cache dir wiped
+        """
+        import glob
+        import sqlite3 as _sqlite3
+        from datetime import UTC as _UTC
+        from datetime import date as _date
+        from datetime import datetime as _dt
+        exp = app.state.experiment
+        if exp is None:
+            return {"mode": "single",
+                    "note": "no experiment loaded; /api/portfolio for single-arm state"}
+
+        today = _date.today().isoformat()
+
+        def _probe_arm(arm) -> dict:
+            db_path = arm.db_url.removeprefix("sqlite:///") if arm.db_url else ""
+            out: dict = {
+                "arm_id": arm.arm_id,
+                "account": arm.alpaca_account,
+                "last_snapshot_ts": None,
+                "last_order_ts": None,
+                "n_snapshots_today": 0,
+                "n_orders_today": 0,
+            }
+            if db_path and Path(db_path).exists():
+                try:
+                    with _sqlite3.connect(db_path) as c:
+                        row = c.execute(
+                            "SELECT MAX(captured_at), SUM(CASE WHEN "
+                            "captured_at LIKE ? THEN 1 ELSE 0 END) FROM "
+                            "paper_snapshots",
+                            (f"{today}%",),
+                        ).fetchone()
+                        if row:
+                            out["last_snapshot_ts"] = row[0]
+                            out["n_snapshots_today"] = int(row[1] or 0)
+                        row2 = c.execute(
+                            "SELECT MAX(submitted_at), SUM(CASE WHEN "
+                            "submitted_at LIKE ? THEN 1 ELSE 0 END) FROM "
+                            "paper_orders",
+                            (f"{today}%",),
+                        ).fetchone()
+                        if row2:
+                            out["last_order_ts"] = row2[0]
+                            out["n_orders_today"] = int(row2[1] or 0)
+                except _sqlite3.Error:
+                    pass
+            return out
+
+        return {
+            "mode": "experiment",
+            "name": exp.name,
+            "as_of": _dt.now(_UTC).isoformat(timespec="seconds"),
+            "arms": [_probe_arm(a) for a in exp.arms],
+            "cache_counts": {
+                "pead_today": len(glob.glob(f".cache/pead/*_{today}.json")),
+                "correlation_today": len(glob.glob(
+                    f".cache/correlation/*_{today}.json")),
+                "regime_fred_today": len(glob.glob(
+                    f".cache/regime/fred_*_{today}.json")),
+                "fundamentals_today": len(glob.glob(
+                    f".cache/fundamentals/*_{today}.json")),
+                "social_today": len(glob.glob(
+                    f".cache/social/*_{today}.json")),
+                "xai_spend_usd": _read_spend_ledger(
+                    f".cache/social/xai_spend_{today}.json"),
+                "ensemble_spend_usd": _read_spend_ledger(
+                    f".cache/ensemble/arm_e_spend_{today}.json"),
+            },
+        }
 
     @app.get("/api/experiment/meta")
     def experiment_meta() -> dict:

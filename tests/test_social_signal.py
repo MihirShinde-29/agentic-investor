@@ -22,7 +22,6 @@ import pytest
 
 from agentic_investor.orchestrator import social_signal as mod
 from agentic_investor.orchestrator.social_signal import (
-    CompositeSignal,
     SocialBatch,
     TickerSentiment,
 )

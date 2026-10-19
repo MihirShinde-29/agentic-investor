@@ -89,7 +89,10 @@ def _fetch_finnhub(ticker: str, frm: str, to: str, api_key: str
         with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT_SEC) as r:  # noqa: S310
             payload = json.loads(r.read().decode("utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as e:
-        logger.debug("finnhub earnings fetch failed for %s: %s", ticker, e)
+        # Promoted to warning on 2026-10-19 so a persistent Finnhub
+        # outage shows up in experiment.out instead of silently
+        # rendering empty arm-F blocks all day.
+        logger.warning("finnhub earnings fetch failed for %s: %s", ticker, e)
         return None
     events = payload.get("earningsCalendar") if isinstance(payload, dict) else None
     if not isinstance(events, list):

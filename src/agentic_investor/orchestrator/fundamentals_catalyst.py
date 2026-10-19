@@ -83,7 +83,10 @@ def _http_get_json(url: str, headers: dict | None = None):
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_SEC) as r:  # noqa: S310
             return json.loads(r.read().decode("utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as e:
-        logger.debug("http fetch failed for %s: %s", url, e)
+        # Warn so a persistent Finnhub/EDGAR outage shows up in
+        # experiment.out instead of silently rendering empty arm-H
+        # blocks all day.
+        logger.warning("http fetch failed for %s: %s", url, e)
         return None
 
 

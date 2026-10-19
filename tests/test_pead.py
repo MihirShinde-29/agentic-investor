@@ -13,7 +13,6 @@ Monkeypatches the Finnhub HTTP layer so no live calls fire. Covers:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 

@@ -1361,6 +1361,7 @@ def _ensemble_allocate(
             # cost; we subtract snapshots so we only charge our own
             # ensemble fan-out, not whatever else fired this tick.
             from concurrent.futures import ThreadPoolExecutor, as_completed
+
             from agentic_investor.llm.client import get_call_stats
             _pre_cost = get_call_stats().estimated_cost_usd
             with ThreadPoolExecutor(max_workers=len(models)) as ex:

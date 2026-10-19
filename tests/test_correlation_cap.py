@@ -8,7 +8,6 @@ from agentic_investor.orchestrator.correlation_cap import (
 )
 from agentic_investor.orchestrator.state import Allocation, Position
 
-
 # --- pairwise_correlation --------------------------------------------------
 
 def test_correlation_perfect_positive():

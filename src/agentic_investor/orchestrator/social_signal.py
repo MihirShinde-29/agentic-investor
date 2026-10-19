@@ -29,7 +29,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -268,7 +268,9 @@ def _call_grok(tickers: list[str], news_context: str | None,
         )
         r.raise_for_status()
     except (httpx.HTTPError, httpx.TimeoutException) as e:
-        logger.debug("grok call failed: %s", e)
+        # Warn on persistent xAI/Grok outage so EOD scanner picks it
+        # up rather than silently rendering empty arm-I blocks.
+        logger.warning("grok call failed: %s", e)
         return None
     try:
         body = r.json()
@@ -330,11 +332,13 @@ def _trends_for(ticker: str) -> dict | None:
 # --- composite + divergence ------------------------------------------
 
 
-def _tag_divergence(sent: float | None, delta: float | None
-                    ) -> CompositeSignal.__annotations__["divergence_tag"]:
+def _tag_divergence(sent: float | None, delta: float | None) -> str:
     """Four-quadrant tagger plus "no opinion" fallback. Thresholds
     picked loose on purpose - the LLM reads the raw numbers too,
-    so this tag is a hint not a verdict."""
+    so this tag is a hint not a verdict. Return type is one of the
+    literal strings in CompositeSignal.divergence_tag; keeping it a
+    plain `str` here instead of a Literal-via-__annotations__ hack
+    that ruff can't trace."""
     if sent is None or delta is None:
         return "NEUTRAL"
     bullish = sent > 0.2
