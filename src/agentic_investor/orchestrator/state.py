@@ -120,15 +120,30 @@ class Allocation(BaseModel):
     reasoning: AllocationReasoning | None = Field(
         default=None,
         description=(
-            "Emit this BEFORE positions/cash_pct. Structured bull/bear/"
-            "disqualifier/verdict trace. The loop logs it for post-hoc "
-            "calibration; nothing in it drives sizing directly."
+            "Emit this BEFORE portfolio_rationale/positions/cash_pct. "
+            "Structured bull/bear/disqualifier/verdict trace. The loop "
+            "logs it for post-hoc calibration; nothing in it drives "
+            "sizing directly."
+        ),
+    )
+    # Keep adjacent to `reasoning` - with OpenAI structured output
+    # fields emit in declaration order, and the model will drop this
+    # if it lands after positions/cash_* (treats the nested reasoning
+    # block as "the rationale" and moves on). Instructor retries don't
+    # recover: the schema error says "Field required" without naming
+    # the field in a way the model recognizes mid-stream.
+    portfolio_rationale: str = Field(
+        description=(
+            "2-4 sentences summarizing the allocation: what mix you built "
+            "and why it fits the risk band and current conditions. "
+            "Required and distinct from the structured reasoning above - "
+            "this is the first thing you read on the NEXT tick, so write "
+            "it for future-you."
         ),
     )
     positions: list[Position]
     cash_pct: float = Field(ge=0.0, le=100.0)
     cash_dollars: float = Field(ge=0.0)
-    portfolio_rationale: str
     # LLM-nominated tickers to drop from the on-deck watchlist. Populated
     # when the LLM judges a promoted-but-not-acted-on candidate no longer
     # worth watching (stale news, thesis moved, no follow-up flow). Loop
@@ -162,8 +177,15 @@ class Allocation(BaseModel):
             ticker = (_field(p, "ticker") or "").strip().lower()
             weight = float(_field(p, "weight_pct") or 0.0)
             if ticker in cash_labels or ticker == "":
-                pseudo_cash_pct += weight
-                pseudo_cash_dollars += float(_field(p, "dollars") or 0.0)
+                # Also handle the case where the LLM stuffs the outer
+                # Allocation's cash_pct / cash_dollars sibling fields *into*
+                # the Position dict itself. weight_pct/dollars are often
+                # missing in that variant, so fall back to the sibling names.
+                pseudo_cash_pct += weight or float(_field(p, "cash_pct") or 0.0)
+                pseudo_cash_dollars += (
+                    float(_field(p, "dollars") or 0.0)
+                    or float(_field(p, "cash_dollars") or 0.0)
+                )
                 continue
             # Position.weight_pct is Field(gt=0). LLMs still emit 0pp
             # "phantom" positions (acknowledgement without conviction). Drop
@@ -208,7 +230,14 @@ class Allocation(BaseModel):
         total = sum(p.weight_pct for p in self.positions) + self.cash_pct
         if 99.5 <= total <= 100.5:
             return self
-        if 90.0 <= total <= 115.0:
+        # Widened from [90, 115] after 2026-10-15 showed gpt-4o-mini
+        # dead-looping on a 70-sum pattern (five identical 70-70-70-70-70
+        # responses). The under-70 case is "positions sum to 70, cash
+        # dropped to 0" - valid intent, just needs renormalization. The
+        # over-115 case is still rare and asymmetric so we only stretched
+        # upward to 120 (120 implies the model double-counted one small
+        # position; higher usually means something structurally wrong).
+        if 70.0 <= total <= 120.0:
             factor = 100.0 / total
             for p in self.positions:
                 p.weight_pct = round(p.weight_pct * factor, 2)
@@ -218,9 +247,15 @@ class Allocation(BaseModel):
             residual = 100.0 - (sum(p.weight_pct for p in self.positions) + self.cash_pct)
             self.cash_pct = round(self.cash_pct + residual, 2)
             return self
+        direction = "over" if total > 100 else "under"
+        delta = abs(total - 100)
+        factor = 100.0 / total if total > 0 else 1.0
         raise ValueError(
-            f"weights sum to {total:.2f}, outside repair band [90, 115]; "
-            f"regenerate allocation"
+            f"weights sum to {total:.2f} ({direction} by {delta:.2f}pp). "
+            f"Required invariant: sum(positions.weight_pct) + cash_pct == 100.00 "
+            f"(repair band [70, 120] for auto-renorm). "
+            f"Scale every position's weight_pct and dollars by {factor:.4f} and "
+            f"set cash_pct to the remainder, then re-emit."
         )
 
 

@@ -32,6 +32,7 @@ from agentic_investor.orchestrator.state import (
     Allocation,
     GraphState,
     OrchestratorRequest,
+    Position,
     Recommendation,
     check_profile_rules,
     repair_allocation,
@@ -758,6 +759,21 @@ def _messages(state: GraphState) -> list[dict]:
     if macro_pb:
         fast_sections.append(f"## 2. Market regime\n{macro_pb}")
 
+    # M10 regime-agent block (features-v1 arm G). Adds a classifier
+    # label + suggested risk posture on top of the shared macro block
+    # above. Returns "" when REGIME_AGENT_ENABLED is off, no FRED key
+    # is set, or the fetch produced nothing. Prompt-only hint - no
+    # StrategyProfile mutation, so replay stays deterministic.
+    try:
+        from agentic_investor.orchestrator.regime_agent import (
+            build_regime_agent_block,
+        )
+        _regime_block = build_regime_agent_block()
+        if _regime_block:
+            fast_sections.append(_regime_block)
+    except Exception as _e:  # noqa: BLE001
+        logger.debug("regime_agent block skipped: %s", _e)
+
     if state.get("stale_evidence_hint"):
         fast_sections.append(
             "## STALE EVIDENCE HINT (loop-side)\n"
@@ -893,11 +909,12 @@ def _messages(state: GraphState) -> list[dict]:
             + precedents
         )
 
-    # Verdict-feedback block (arm B's Jev integration). Self-serves
+    # Verdict-feedback block (features-v1 arm C, M17-lite). Self-serves
     # from paper_snapshots + paper_orders under settings.database_url;
-    # returns "" when the JEV_VERDICT_ENABLED flag is off so arms A/C
-    # get no extra prompt content. Behind try/except because a prompt-
-    # block bug should never break the whole regen path.
+    # returns "" when both VERDICT_FEEDBACK_ENABLED and JEV_VERDICT_ENABLED
+    # are off, so any arm without one of those flags gets no extra prompt
+    # content. Behind try/except because a prompt-block bug should never
+    # break the whole regen path.
     try:
         from agentic_investor.config import get_settings as _get_settings
         from agentic_investor.orchestrator.verdict_feedback import (
@@ -912,6 +929,61 @@ def _messages(state: GraphState) -> list[dict]:
                 fast_sections.append(_verdict_block)
     except Exception as _e:  # noqa: BLE001
         logger.debug("verdict-feedback block skipped: %s", _e)
+
+    # PEAD block (features-v1 arm F). Returns "" when PEAD_ENABLED is
+    # off, no Finnhub key is set, or no ticker in the universe has an
+    # earnings event in the 30-day window. Universe passed in is the
+    # frozen top-N + previous-allocation holdings - same shape the
+    # correlation hint uses on line ~804.
+    try:
+        from agentic_investor.orchestrator.pead import build_pead_block
+        _pead_universe: set[str] = {t.upper() for t in (req.tickers or [])}
+        if prev_alloc is not None:
+            for _p in prev_alloc.positions:
+                _pead_universe.add(_p.ticker.upper())
+        _pead_block = build_pead_block(sorted(_pead_universe))
+        if _pead_block:
+            fast_sections.append(_pead_block)
+    except Exception as _e:  # noqa: BLE001
+        logger.debug("pead block skipped: %s", _e)
+
+    # Fundamentals + catalyst block (features-v1 arm H). Finnhub
+    # /stock/metric + /calendar/earnings + /stock/insider-transactions
+    # + SEC EDGAR filings listing. Full-text SEC RAG is deferred
+    # post-launch; the listing + fundamentals + catalyst scoring
+    # alone is enough signal for the Mon vs. B comparison.
+    try:
+        from agentic_investor.orchestrator.fundamentals_catalyst import (
+            build_fundamentals_catalyst_block,
+        )
+        _fc_universe: set[str] = {t.upper() for t in (req.tickers or [])}
+        if prev_alloc is not None:
+            for _p in prev_alloc.positions:
+                _fc_universe.add(_p.ticker.upper())
+        _fc_block = build_fundamentals_catalyst_block(sorted(_fc_universe))
+        if _fc_block:
+            fast_sections.append(_fc_block)
+    except Exception as _e:  # noqa: BLE001
+        logger.debug("fundamentals_catalyst block skipped: %s", _e)
+
+    # Social-sentiment block (features-v1 arm I). Grok X-native +
+    # Google Trends composite. Universe = frozen top-N plus held
+    # (same shape PEAD uses). Returns "" when both axis flags are
+    # off, no xAI key, or every lookup produced zero signal.
+    try:
+        from agentic_investor.orchestrator.social_signal import (
+            build_social_block,
+        )
+        _soc_universe: set[str] = {t.upper() for t in (req.tickers or [])}
+        if prev_alloc is not None:
+            for _p in prev_alloc.positions:
+                _soc_universe.add(_p.ticker.upper())
+        _news_ctx = (state.get("news_batch_context") or "").strip() or None
+        _soc_block = build_social_block(sorted(_soc_universe), _news_ctx)
+        if _soc_block:
+            fast_sections.append(_soc_block)
+    except Exception as _e:  # noqa: BLE001
+        logger.debug("social block skipped: %s", _e)
 
     # Opening-intent block: today's pre-market held plans. Returns
     # "" outside the first post-open regens (when nothing is held)
@@ -1065,34 +1137,195 @@ def _pick_median_sample(samples: list[Allocation]) -> Allocation:
     return min(samples, key=_l1)
 
 
+# features-v1 arm E default ensemble pair. Preserves the single-model
+# default for every other arm; only the dedicated flag flips this on.
+_CROSS_MODEL_DEFAULT_PAIR = ("gpt-4o-mini", "anthropic/claude-haiku-4-5")
+
+# Weight-spread (pp) above which a ticker is attenuated. Below this
+# spread the blended weight is just the mean; above, the mean is
+# scaled down linearly to 0 at 50pp, with the excess flowing to cash.
+_ATTEN_SPREAD_MIN_PP = 10.0
+_ATTEN_SPREAD_MAX_PP = 50.0
+
+
+def _attenuation_factor(spread_pp: float) -> float:
+    """Linear taper: 1.0 at spread <= 10pp, 0.0 at spread >= 50pp.
+
+    Chosen as the simplest shape that satisfies the arm E spec: "no
+    attenuation at <=10pp disagreement, fully to cash at a wide
+    disagreement." A sigmoid would be smoother at the knees but adds
+    a tuning parameter we don't have data to pick.
+    """
+    if spread_pp <= _ATTEN_SPREAD_MIN_PP:
+        return 1.0
+    if spread_pp >= _ATTEN_SPREAD_MAX_PP:
+        return 0.0
+    return 1.0 - (
+        (spread_pp - _ATTEN_SPREAD_MIN_PP)
+        / (_ATTEN_SPREAD_MAX_PP - _ATTEN_SPREAD_MIN_PP)
+    )
+
+
+def _blend_cross_model(samples: list[Allocation]
+                       ) -> tuple[Allocation, dict]:
+    """Blend samples per the arm E rule: mean weight per ticker with
+    disagreement attenuation. Returns (blended, blend_meta).
+
+    - Union of tickers; a model that didn't name a ticker contributes
+      0pp (missing = conviction=0, not "undefined").
+    - Spread = max - min across samples for that ticker.
+    - Blended weight = mean(weights) * attenuation_factor(spread).
+    - Any mass lost to attenuation flows to cash so weights still
+      sum to 100.
+    - Picks the sample closest to the blended vector (L1) for the
+      template rationale text so we don't invent LLM output.
+    """
+    if not samples:
+        raise ValueError("cannot blend an empty sample list")
+    if len(samples) == 1:
+        return samples[0], {"ticker_spreads": {}, "attenuated_pp": 0.0}
+
+    per_sample = [
+        {p.ticker.upper(): p.weight_pct for p in s.positions}
+        for s in samples
+    ]
+    tickers = sorted({t for w in per_sample for t in w})
+
+    equity_budget = sum(s.cash_pct for s in samples) / len(samples)
+    equity_budget = max(0.0, 100.0 - equity_budget)  # soft; recomputed below
+
+    blended_weights: dict[str, float] = {}
+    ticker_spreads: dict[str, dict] = {}
+    for tk in tickers:
+        weights = [w.get(tk, 0.0) for w in per_sample]
+        mean = sum(weights) / len(weights)
+        spread = max(weights) - min(weights)
+        factor = _attenuation_factor(spread)
+        blended_weights[tk] = round(mean * factor, 2)
+        ticker_spreads[tk] = {
+            "mean_pct": round(mean, 2),
+            "spread_pp": round(spread, 2),
+            "atten": round(factor, 3),
+            "weight_pct": blended_weights[tk],
+        }
+
+    # Drop zero-weighted tickers (attenuated to the floor).
+    blended_weights = {t: w for t, w in blended_weights.items() if w > 0.01}
+
+    # Reclaim the lost mass as cash so the Allocation validator passes.
+    total_eq = sum(blended_weights.values())
+    cash_pct = round(100.0 - total_eq, 2)
+    attenuated_pp = round(
+        sum(ts["mean_pct"] for ts in ticker_spreads.values())
+        - total_eq,
+        2,
+    )
+
+    template = _pick_median_sample(samples)
+    tmpl_meta = {p.ticker.upper(): p for p in template.positions}
+
+    equity_total_dollars = sum(p.dollars for p in template.positions) + \
+        template.cash_dollars
+
+    new_positions = []
+    for tk, w in sorted(blended_weights.items(), key=lambda kv: -kv[1]):
+        tp = tmpl_meta.get(tk)
+        rationale = (tp.rationale if tp is not None else
+                     "blended across cross-model samples")
+        triggering = (list(tp.triggering_news_ids)
+                      if tp is not None else [])
+        new_positions.append(
+            Position(
+                ticker=tk,
+                weight_pct=w,
+                dollars=round(w / 100.0 * equity_total_dollars, 2),
+                rationale=rationale,
+                triggering_news_ids=triggering,
+            )
+        )
+    cash_dollars = round(cash_pct / 100.0 * equity_total_dollars, 2)
+
+    blended = Allocation(
+        reasoning=template.reasoning,
+        positions=new_positions,
+        cash_pct=cash_pct,
+        cash_dollars=cash_dollars,
+        portfolio_rationale=(
+            "Cross-model blend of gpt-4o-mini and claude-haiku. Weights "
+            "are per-ticker means; disagreement >10pp spread attenuated "
+            f"(total {attenuated_pp:.1f}pp redirected to cash)."
+        ),
+        on_deck_purge=template.on_deck_purge,
+    )
+    return blended, {
+        "ticker_spreads": ticker_spreads,
+        "attenuated_pp": attenuated_pp,
+    }
+
+
 def _ensemble_allocate(
     state: GraphState, messages: list[dict],
 ) -> tuple[Allocation, dict | None]:
-    """Run multiple samples (self-consistency or cross-model) and pick a
-    median. Env-controlled so the default remains a single LLM call.
+    """Run multiple samples and combine them. Three paths:
 
-    AGENTIC_SELF_CONSISTENCY_N=int   -> sample N times, same model, temp 0.4.
-    AGENTIC_ENSEMBLE_MODELS=csv      -> sample one call per named model,
-                                        temp inherits default. Overrides
-                                        SELF_CONSISTENCY_N when both set.
+    AGENTIC_CROSS_MODEL_ENSEMBLE_ENABLED=1  -> features-v1 arm E.
+       Pin models to gpt-4o-mini + claude-haiku-4-5, run in parallel,
+       blend by mean weight with disagreement attenuation (see
+       `_blend_cross_model`).
+    AGENTIC_ENSEMBLE_MODELS=csv            -> cross-model with the
+       listed models (sequential, median-pick). Legacy path.
+    AGENTIC_SELF_CONSISTENCY_N=int         -> sample N times, same
+       model, temp 0.4, median-pick.
+
+    Env-controlled so the default remains one LLM call.
     """
     from agentic_investor.flags import flags
 
+    cross_model_arm_e = flags.CROSS_MODEL_ENSEMBLE_ENABLED
     models = list(flags.ENSEMBLE_MODELS)
     n = flags.SELF_CONSISTENCY_N
+
+    if cross_model_arm_e and not models:
+        models = list(_CROSS_MODEL_DEFAULT_PAIR)
 
     if not models and n < 2:
         return structured_complete(Allocation, messages), None
 
     samples: list[Allocation] = []
     if models:
-        for m in models:
-            try:
-                samples.append(structured_complete(Allocation, messages, model=m))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("ensemble sample failed for model=%s: %s", m, e)
-        meta_kind = "cross_model"
-        meta_extra = {"models": models}
+        meta_kind = "cross_model_arm_e" if cross_model_arm_e else "cross_model"
+        meta_extra: dict = {"models": models}
+        if cross_model_arm_e:
+            # Parallel fan-out: both calls fire concurrently so regen
+            # latency stays near max(t_openai, t_anthropic) instead of
+            # sum. ThreadPoolExecutor is enough - structured_complete
+            # is I/O-bound, not CPU-bound.
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            with ThreadPoolExecutor(max_workers=len(models)) as ex:
+                futures = {
+                    ex.submit(structured_complete,
+                              Allocation, messages, model=m): m
+                    for m in models
+                }
+                for fut in as_completed(futures):
+                    m = futures[fut]
+                    try:
+                        samples.append(fut.result())
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(
+                            "arm-E ensemble sample failed for model=%s: %s",
+                            m, e,
+                        )
+        else:
+            for m in models:
+                try:
+                    samples.append(
+                        structured_complete(Allocation, messages, model=m)
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "ensemble sample failed for model=%s: %s", m, e,
+                    )
     else:
         for _ in range(n):
             try:
@@ -1116,13 +1349,23 @@ def _ensemble_allocate(
         return samples[0], {"kind": meta_kind, "n_ok": 1, **meta_extra}
 
     agreement = _agreement_score(samples)
-    picked = _pick_median_sample(samples)
-    meta = {
-        "kind": meta_kind,
-        "n_ok": len(samples),
-        "agreement": round(agreement, 3),
-        **meta_extra,
-    }
+    if meta_kind == "cross_model_arm_e":
+        picked, blend_meta = _blend_cross_model(samples)
+        meta = {
+            "kind": meta_kind,
+            "n_ok": len(samples),
+            "agreement": round(agreement, 3),
+            **meta_extra,
+            **blend_meta,
+        }
+    else:
+        picked = _pick_median_sample(samples)
+        meta = {
+            "kind": meta_kind,
+            "n_ok": len(samples),
+            "agreement": round(agreement, 3),
+            **meta_extra,
+        }
     logger.info(
         "%s: n=%d agreement=%.2f meta=%s",
         meta_kind, len(samples), agreement, meta_extra,
@@ -1156,9 +1399,31 @@ def repair(state: GraphState) -> dict:
     Applies position-count cap + cash floor so downstream rebalancing sees
     a target that respects the profile even when the LLM doesn't. Structured
     events flow up to the loop for session logging.
+
+    Features-v1 arm D also runs the correlation-aware joint-exposure cap
+    (`AGENTIC_CORRELATION_AWARE_ENABLED=1`) after the standard repair pass -
+    scaling comes last so position-cap drops don't invalidate correlation
+    math on tickers that were about to be dropped anyway.
     """
     profile = _profile_from_state(state)
     repaired, notes, events = repair_allocation(state["allocation"], profile)
+
+    from agentic_investor.flags import flags
+    if flags.CORRELATION_AWARE_ENABLED and len(repaired.positions) >= 2:
+        try:
+            from agentic_investor.orchestrator.correlation_cap import (
+                apply_correlation_cap,
+            )
+            repaired, cap_notes, cap_events = apply_correlation_cap(
+                repaired,
+                rho_threshold=float(flags.CORRELATION_CAP_RHO),
+                joint_cap_pct=float(flags.CORRELATION_CAP_JOINT_PCT),
+            )
+            notes.extend(cap_notes)
+            events.extend(cap_events)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("correlation cap skipped (%s)", e)
+
     if notes:
         logger.info("alloc_repair: %s", "; ".join(notes))
     return {"allocation": repaired, "repair_events": events}

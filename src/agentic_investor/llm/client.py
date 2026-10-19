@@ -70,6 +70,9 @@ _PRICES: dict[str, tuple[float, float]] = {
     "gpt-4o": (2.50, 10.00),
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-5.6-luna": (0.20, 1.20),
+    "gpt-5.6-terra": (2.00, 12.00),
+    "gpt-5.6-sol": (4.00, 20.00),
     "gemini/gemini-flash-latest": (0.30, 2.50),
     "gemini/gemini-flash-lite-latest": (0.075, 0.30),
     "gemini/gemini-2.5-flash": (0.30, 2.50),
@@ -323,20 +326,19 @@ def structured_complete[T: BaseModel](
     *,
     model: str | None = None,
     temperature: float | None = None,
-    max_retries: int = 5,
-    timeout: float = 30.0,
+    max_retries: int = 7,
+    timeout: float = 120.0,
 ) -> T:
     """Call the LLM and return a validated instance of response_model.
 
     Two retry loops layered here:
     - instructor's max_retries re-prompts the LLM when the reply fails schema
-      validation. Bumped from 3 to 5 after the 2026-09-18 A/B revealed a
-      recurring 'cash as position' hallucination pattern (gpt-4o-mini
-      occasionally ships `{"ticker": "cash", "cash_pct": ...}` inside the
-      positions list instead of using the top-level cash_pct field). At 3
-      the loop tripped tick_errors on ~3% of ticks across all three arms;
-      5 lets instructor's error-feedback re-prompt heal it silently at
-      the cost of ~1-2 extra LLM calls on the affected ticks.
+      validation. Was 3 originally, bumped to 5 after the 2026-09-18 A/B
+      revealed a recurring 'cash as position' hallucination pattern. Bumped
+      again to 7 after 2026-10-13's cluster of weights-sum validator
+      failures where the LLM was clearly converging on the right answer
+      across retries (155 -> 155 -> 120 -> 80 on one tick) but ran out
+      of attempts before landing in the repair band.
     - the outer tenacity decorator retries on provider transient errors
       (503, 429, connection blips) with exponential backoff, walking the
       exception chain because instructor wraps provider errors.
@@ -345,6 +347,12 @@ def structured_complete[T: BaseModel](
 
     `timeout` bounds each individual completion call so a stuck provider
     response can't freeze the whole loop while tenacity waits for it.
+    One gotcha: instructor's inner retry (v2/core/retry.py:155-158) ALSO
+    reads this kwarg and ORs stop_after_delay(timeout) into its stop
+    condition, so `timeout` doubles as the total-retry-time wall clock.
+    Previously 30s meant max_retries=7 silently capped at ~5 attempts
+    against a 50k-char prompt at ~6s/attempt. 120s gives the 7-attempt
+    budget real room while still unblocking a truly stuck call.
     """
     s = get_settings()
     # LiteLLM's OpenAI adapter strips Anthropic-only cache_control markers

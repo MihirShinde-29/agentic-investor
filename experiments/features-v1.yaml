@@ -1,0 +1,127 @@
+# features-v1: 9-arm feature A/B on Alpaca paper accounts.
+#
+# Launches Mon of week 5 after the Fri 2026-10-16 close of the 3-arm
+# reasoning-quality experiment. All 9 paper accounts reset to $100k at
+# launch. Each new arm = Jev materiality baseline + exactly one isolated
+# feature so pairwise P&L deltas stay interpretable.
+#
+# Headline comparisons by design:
+#   A vs B  — Jev gate vs finBERT baseline (continues the ~p=0.18 claim
+#             from reasoning-quality; A=finBERT control stays live).
+#   B vs C  — verdict-feedback loop on top of Jev (M17 lite,
+#             self-attribution signal).
+#   B vs D  — correlation-aware allocation on top of Jev.
+#   B vs E  — cross-model ensemble (gpt-4o-mini + haiku vote).
+#   B vs F  — post-earnings-drift (PEAD) handling.
+#   B vs G  — M10 regime agent (VIX + yield curve + Fed + sectors + credit).
+#   B vs H  — M11 fundamentals + catalyst + SEC EDGAR filings RAG.
+#   B vs I  — social signal (Grok X-native + Google Trends composite).
+#
+# Shared across arms:
+#   - pre-market lead 30 min (--pre-market-lead-min 30 on launch)
+#   - AGENTIC_MEM_RECYCLE_MB=6144 (supervisor sets this)
+#   - all price/news bus + ml-service infra identical
+#   - whipsaw guard window 15 min on every Jev arm (B..I)
+#
+# Launch policy:
+#   - No mid-week config changes. Freeze until end of week 5.
+#   - Target run length: 30+ trading days to overcome 9-arm pairwise
+#     multiple-testing power loss (~Bonferroni p<0.05/36=0.0014).
+name: features-v1
+arms:
+  A:  # Pure baseline / control. finBERT prefilter only. No LLM gate,
+      # no verdict feedback, no new features. Carries the headline
+      # A/C-style claim from reasoning-quality forward.
+    alpaca_account: primary
+    config_diff:
+      cooldown_seconds: 1500
+    env:
+      AGENTIC_CITE_TO_TRADE: "0"
+      AGENTIC_JEV_VERDICT_ENABLED: "0"
+      AGENTIC_JEV_MATERIALITY_ENABLED: "0"
+      AGENTIC_LAYA_MATERIALITY_ENABLED: "0"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "0"
+
+  B:  # Jev materiality baseline. The anchor for every feature arm (C..I)
+      # that layers one feature on top. Same shape as reasoning-quality C.
+    alpaca_account: secondary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_VERDICT_ENABLED: "0"
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_LAYA_MATERIALITY_ENABLED: "0"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+
+  C:  # B + verdict-feedback loop (M17 lite). Renders per-ticker verdicts
+      # for the LLM's own recent decisions AND recent drift-skipped
+      # proposals into the regen prompt. Tests self-attribution signal.
+      # Plumbing shipped 2026-09-15 (news_id, triggering_news_ids,
+      # proposed_intents on opinion_drift_skip).
+    alpaca_account: tertiary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_VERDICT_FEEDBACK_ENABLED: "1"
+
+  D:  # B + correlation-aware allocation. Covariance cap on highly-corr
+      # held pairs so e.g. NVDA+MSFT (~70% corr) can't both go to 25%.
+    alpaca_account: quaternary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_CORRELATION_AWARE_ENABLED: "1"
+
+  E:  # B + cross-model ensemble (M14 piece #15). gpt-4o-mini + Haiku
+      # parallel allocator calls, blend/vote on weights, attenuate on
+      # disagreement.
+    alpaca_account: quinary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_CROSS_MODEL_ENSEMBLE_ENABLED: "1"
+
+  F:  # B + PEAD (post-earnings-drift) handling. Finnhub earnings
+      # calendar + 30-day post-earnings tag + surprise up/down-weight.
+    alpaca_account: senary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_PEAD_ENABLED: "1"
+
+  G:  # B + M10 regime agent (proper). VIX + yield curve (10Y-2Y,
+      # 10Y-3M) + Fed rate + credit spreads (BAA-AAA) + 11 SPDR sector
+      # relative strength -> bull/bear/sideways/crash classifier.
+      # Feeds allocator prompt + nudges StrategyProfile risk tier.
+    alpaca_account: septenary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_REGIME_AGENT_ENABLED: "1"
+
+  H:  # B + M11 fundamentals + catalyst (proper). Finnhub /stock/metric
+      # full suite + earnings + insider transactions + SEC EDGAR
+      # filings RAG (10-K/10-Q/8-K XBRL fetch, chunk+embed, retrieval+
+      # HyDE, composition into allocator context).
+    alpaca_account: octonary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_FUNDAMENTALS_CATALYST_ENABLED: "1"
+
+  I:  # B + social sentiment via Grok (xAI native X access) + Google
+      # Trends (pytrends 7-day interest + 24h delta). Composite signal
+      # for retail-attention; divergence between platforms is the
+      # alpha-shaped read.
+    alpaca_account: nonary
+    config_diff: {}
+    env:
+      AGENTIC_JEV_MATERIALITY_ENABLED: "1"
+      AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"
+      AGENTIC_SOCIAL_GROK_ENABLED: "1"
+      AGENTIC_SOCIAL_TRENDS_ENABLED: "1"

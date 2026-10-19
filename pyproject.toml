@@ -11,12 +11,24 @@ dependencies = [
     "alpaca-py>=0.44.0",
     "fastapi>=0.115.0",
     "instructor>=1.15.4",
-    "langfuse>=2.60.0",
+    # Pinned <3 because litellm 1.96.2's built-in langfuse integration
+    # reads `langfuse.version.__version__`, which the SDK renamed to
+    # `langfuse._version` in 3.x. Caught by a live trace probe on
+    # 2026-10-19 — uv had resolved to 4.15.1 under the open >=2.60 pin
+    # and every structured_complete call crashed when the Langfuse
+    # keys were set. Bump the upper bound once litellm's langfuse
+    # integration catches up, OR replace with a direct Langfuse-SDK
+    # custom callback.
+    "langfuse>=2.60.0,<3.0",
     "langgraph>=1.2.11",
     "litellm>=1.96.2",
     "matplotlib>=3.11.1",
     "pandas>=3.0.5",
     "pydantic-settings>=2.15.0",
+    # Google Trends via the pytrends scraper. Only used by
+    # features-v1 arm I; falls back to a no-op social block when the
+    # endpoint 429s (which it does often — free tier is aggressive).
+    "pytrends>=4.9.2",
     "sentence-transformers>=6.0.0",
     # sqlite-vec backs both the M17 rec store (#144) and the news store
     # (#146) after chromadb was retired for HNSW-corruption fragility.

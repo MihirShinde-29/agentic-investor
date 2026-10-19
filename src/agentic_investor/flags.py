@@ -279,6 +279,119 @@ _register(
 )
 
 
+# features-v1 experiment arm toggles --------------------------------------
+# One flag per arm C..I in experiments/features-v1.yaml. Each arm layers
+# exactly one feature on top of the Jev-materiality baseline (arm B) so
+# pairwise comparisons stay interpretable. Default off everywhere.
+
+_register(
+    "AGENTIC_VERDICT_FEEDBACK_ENABLED", False, "bool_01",
+    "features-v1 arm C. When '1', an aggregator reads news_id / "
+    "triggering_news_ids / proposed_intents (opinion_drift_skip) from "
+    "the arm's session store and renders ~280 tokens of verdicts on "
+    "the LLM's own recent fills (cap 8) and drift-skipped proposals "
+    "(cap 6) into the allocator prompt's fast_tail. Verdict labels: "
+    "WORKING / WRONG / UNCLEAR / TOO-EARLY. Rationale: closed-loop "
+    "self-attribution — the LLM sees which of its own recent decisions "
+    "worked and which of its blocked decisions would have.",
+)
+_register(
+    "AGENTIC_CORRELATION_AWARE_ENABLED", False, "bool_01",
+    "features-v1 arm D. When '1', the allocator applies a covariance "
+    "cap: for any two held tickers with 60-day return correlation "
+    "> AGENTIC_CORRELATION_CAP_RHO (default 0.6), the sum of their "
+    "weights is capped at AGENTIC_CORRELATION_CAP_JOINT_PCT (default "
+    "35pp). Prevents accidental sector concentration (e.g. NVDA+MSFT "
+    "both at 25% while 70% correlated). Covariances computed from "
+    "cached daily returns on the trailing window; fallback to "
+    "unconstrained if any ticker has <30 bars.",
+)
+_register(
+    "AGENTIC_CORRELATION_CAP_RHO", 0.6, "float",
+    "Correlation threshold at which the joint-weight cap kicks in. "
+    "Only consulted when AGENTIC_CORRELATION_AWARE_ENABLED=1.",
+)
+_register(
+    "AGENTIC_CORRELATION_CAP_JOINT_PCT", 35.0, "float",
+    "Max joint weight (percentage points) for a pair of tickers whose "
+    "correlation exceeds AGENTIC_CORRELATION_CAP_RHO. Only consulted "
+    "when AGENTIC_CORRELATION_AWARE_ENABLED=1.",
+)
+_register(
+    "AGENTIC_CROSS_MODEL_ENSEMBLE_ENABLED", False, "bool_01",
+    "features-v1 arm E. When '1', the allocator fires both gpt-4o-mini "
+    "and Anthropic Haiku in parallel on the same prompt, then blends "
+    "the two Allocation outputs: per-ticker weight = mean(weights), "
+    "confidence = mean(conf) * agreement_factor where agreement_factor "
+    "attenuates on large weight disagreements (|w1 - w2| > 10pp). "
+    "On any single-model failure, uses the surviving model's output "
+    "unchanged. Doubles LLM cost per regen; cuts single-model-bias "
+    "risk.",
+)
+_register(
+    "AGENTIC_PEAD_ENABLED", False, "bool_01",
+    "features-v1 arm F. When '1', the signal snapshot gets a PEAD "
+    "(post-earnings-announcement-drift) column: for each held / "
+    "candidate ticker within 30 days of its most recent earnings "
+    "(Finnhub earnings-calendar), tag with the EPS surprise sign and "
+    "magnitude. Allocator prompt gets a short block instructing it to "
+    "up-weight positive-surprise names and down-weight negative-"
+    "surprise names, decaying linearly to zero at day 30 post-event. "
+    "Most durable anomaly in academic finance.",
+)
+_register(
+    "AGENTIC_REGIME_AGENT_ENABLED", False, "bool_01",
+    "features-v1 arm G (M10 proper). When '1', a regime agent fetches "
+    "VIX + yield curve (10Y-2Y, 10Y-3M via FRED) + Fed funds + credit "
+    "spreads (BAA-AAA via FRED) + 11 SPDR sector-ETF relative strength "
+    "and runs a rules-based classifier -> {bull, bear, sideways, "
+    "crash}. Classification refreshes once per morning + on any VIX "
+    "> 25 intraday. Feeds the allocator prompt as a regime block AND "
+    "nudges the StrategyProfile risk tier (bull -> aggressive, "
+    "sideways -> balanced, bear -> conservative, crash -> defensive).",
+)
+_register(
+    "AGENTIC_FUNDAMENTALS_CATALYST_ENABLED", False, "bool_01",
+    "features-v1 arm H (M11 proper). When '1', the allocator receives "
+    "fundamentals (Finnhub /stock/metric: P/E, debt/equity, margins, "
+    "ROE, EPS growth) + catalysts (upcoming earnings dates, insider "
+    "transactions /stock/insider-transactions, recent 8-K filings). "
+    "SEC EDGAR 10-K/10-Q/8-K filings are chunked + embedded into a "
+    "ChromaDB collection; the retrieval step uses HyDE on the current "
+    "news batch to pull the most relevant filing passages into "
+    "allocator context.",
+)
+_register(
+    "AGENTIC_SOCIAL_GROK_ENABLED", False, "bool_01",
+    "features-v1 arm I. When '1', an xAI Grok client is called per "
+    "news batch for native X (Twitter) retail sentiment on each ticker "
+    "in the batch, returning per-ticker {sentiment, confidence, "
+    "citations}. Replaces the Reddit PRAW path entirely — Grok's "
+    "native X access collapses fetch + composite into a single typed "
+    "call. Falls back to no-op (zero social signal) on API failure.",
+)
+_register(
+    "AGENTIC_SOCIAL_TRENDS_ENABLED", False, "bool_01",
+    "features-v1 arm I companion flag. When '1', pytrends fetches "
+    "Google Trends interest-over-time (7-day window) + 24h delta per "
+    "ticker. Composited with the Grok signal in the allocator prompt "
+    "to give both a sentiment axis (Grok/X) and an attention axis "
+    "(Trends search volume). Platform divergence (sentiment+ but "
+    "attention-, or attention+ but sentiment silent) is the alpha-"
+    "shaped read. Falls back to no-op on pytrends throttle.",
+)
+_register(
+    "AGENTIC_SOCIAL_GROK_DAILY_CAP_USD", 2.0, "float",
+    "Hard per-UTC-day spend cap for arm I's Grok calls. Tracked in "
+    ".cache/social/xai_spend_<day>.json; before every Grok call the "
+    "running total is checked against this cap and the call is "
+    "skipped (returning no social signal) once it would push over. "
+    "Set to 0 to disable the cap entirely (dangerous - a stuck retry "
+    "loop could drain the xAI balance in a few hours). Default $2 is "
+    "roughly 2-3x the expected daily spend at normal regen cadence.",
+)
+
+
 # Trade guardrails --------------------------------------------------------
 
 _register(

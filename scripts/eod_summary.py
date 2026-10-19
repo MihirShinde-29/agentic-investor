@@ -12,13 +12,18 @@ I was doing nightly:
   7. Optionally kill the supervisor tree and rotate the log
 
 Usage:
-    python scripts/eod_summary.py                   # dry report, no kill
-    python scripts/eod_summary.py --shutdown        # also kill + rotate
-    python scripts/eod_summary.py --since 2026-09-22   # significance window
-    python scripts/eod_summary.py --date 2026-10-01    # back-run a day
+    python scripts/eod_summary.py                       # dry report, no kill
+    python scripts/eod_summary.py --shutdown            # also kill + rotate
+    python scripts/eod_summary.py --since 2026-09-22    # significance window
+    python scripts/eod_summary.py --date 2026-10-01     # back-run a day
+    python scripts/eod_summary.py --experiment features-v1   # 9-arm scope
 
 The report is append-safe (overwrites per date) and markdown-formatted
 for pasting into INTERVIEW_NOTES.md later.
+
+Arm scope: defaults to the three-arm A/B/C reasoning-quality lineup so
+back-runs of past dates stay intact. Pass --experiment NAME to resolve
+the arm list from experiments/NAME.yaml (features-v1 brings in nine).
 """
 from __future__ import annotations
 
@@ -58,8 +63,59 @@ def _run(cmd: list[str], tag: str) -> tuple[int, str]:
         return -1, f"[{tag}] subprocess failed: {exc}"
 
 
-def _snapshot_arms() -> list[dict]:
-    """Alpaca equity + positions snapshot for all 3 arms."""
+_LEGACY_ARM_ENV = {
+    "A": ("ALPACA_API_KEY", "ALPACA_API_SECRET"),
+    "B": ("ALPACA_API_KEY_B", "ALPACA_API_SECRET_B"),
+    "C": ("ALPACA_API_KEY_C", "ALPACA_API_SECRET_C"),
+}
+
+# Account slot -> env-var suffix for the alpaca key/secret pair. Mirrors
+# tools/paper_broker._ACCOUNT_ENV so a manifest-resolved arm's account
+# can be translated back into the right ALPACA_API_KEY_* pair without
+# re-importing the broker (we don't want this script carrying its SDK
+# init path).
+_ACCOUNT_SUFFIX = {
+    "primary":    ("ALPACA_API_KEY",   "ALPACA_API_SECRET"),
+    "secondary":  ("ALPACA_API_KEY_B", "ALPACA_API_SECRET_B"),
+    "tertiary":   ("ALPACA_API_KEY_C", "ALPACA_API_SECRET_C"),
+    "quaternary": ("ALPACA_API_KEY_D", "ALPACA_API_SECRET_D"),
+    "quinary":    ("ALPACA_API_KEY_E", "ALPACA_API_SECRET_E"),
+    "senary":     ("ALPACA_API_KEY_F", "ALPACA_API_SECRET_F"),
+    "septenary":  ("ALPACA_API_KEY_G", "ALPACA_API_SECRET_G"),
+    "octonary":   ("ALPACA_API_KEY_H", "ALPACA_API_SECRET_H"),
+    "nonary":     ("ALPACA_API_KEY_I", "ALPACA_API_SECRET_I"),
+}
+
+
+def _resolve_arm_env(experiment: str | None) -> dict[str, tuple[str, str]]:
+    """Return {arm_id: (key_env, secret_env)} for the configured scope.
+
+    Falls back to the legacy A/B/C triple when no experiment is given;
+    this is still correct for every past date and matches the reports
+    already on disk under out/eod/.
+    """
+    if not experiment:
+        return dict(_LEGACY_ARM_ENV)
+    try:
+        from agentic_investor.experiments.manifest import load_experiment
+    except Exception:  # noqa: BLE001
+        return dict(_LEGACY_ARM_ENV)
+    try:
+        exp = load_experiment(experiment)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[eod] experiment load failed ({exc}); falling back to "
+              "A/B/C", file=sys.stderr)
+        return dict(_LEGACY_ARM_ENV)
+    out: dict[str, tuple[str, str]] = {}
+    for arm in exp.arms:
+        pair = _ACCOUNT_SUFFIX.get(arm.alpaca_account)
+        if pair:
+            out[arm.arm_id] = pair
+    return out or dict(_LEGACY_ARM_ENV)
+
+
+def _snapshot_arms(arm_env: dict[str, tuple[str, str]]) -> list[dict]:
+    """Alpaca equity + positions snapshot for every configured arm."""
     try:
         from dotenv import load_dotenv
         load_dotenv()
@@ -69,14 +125,9 @@ def _snapshot_arms() -> list[dict]:
     except ImportError:
         return []
 
-    arms = {
-        "A": ("ALPACA_API_KEY", "ALPACA_API_SECRET"),
-        "B": ("ALPACA_API_KEY_B", "ALPACA_API_SECRET_B"),
-        "C": ("ALPACA_API_KEY_C", "ALPACA_API_SECRET_C"),
-    }
     today_iso = date.today().isoformat()
     out: list[dict] = []
-    for arm, (kid, sid) in arms.items():
+    for arm, (kid, sid) in arm_env.items():
         key = os.environ.get(kid)
         secret = os.environ.get(sid)
         if not (key and secret):
@@ -117,8 +168,14 @@ def _snapshot_arms() -> list[dict]:
     return out
 
 
-def _scan_issues(log_path: Path, day: str) -> dict:
-    """Walk today's log, bucket the stuff worth escalating."""
+def _scan_issues(log_path: Path, day: str, arms: list[str]) -> dict:
+    """Walk today's log, bucket the stuff worth escalating.
+
+    `arms` controls which arm tags the regexes accept. The gate-latency
+    scan narrows to the subset of arms that run a Jev/Laya gate (every
+    arm except A, which is still a finBERT-only baseline today), to
+    avoid spuriously matching an unrelated bracketed token.
+    """
     issues = {
         "errors": [],        # ERROR / Traceback / CRITICAL lines (non-VIX)
         "vix_flakes": 0,     # yfinance VIX noise, auto-counted not listed
@@ -131,20 +188,27 @@ def _scan_issues(log_path: Path, day: str) -> dict:
     }
     if not log_path.exists():
         return issues
+    # Build the arm-id character class from the configured scope so
+    # 9-arm runs match every tag (features-v1 uses A..I) and legacy
+    # back-runs still match just [ABC].
+    arm_cls = "[" + "".join(sorted(set(arms))) + "]"
+    gate_arms = [a for a in arms if a != "A"]
+    gate_cls = ("[" + "".join(sorted(set(gate_arms))) + "]"
+                if gate_arms else arm_cls)
     gate_lat_re = re.compile(
-        r"\[([BC])\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
+        r"\[(" + gate_cls + r")\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
         r"\[(laya|jev)_materiality_gate\] .* "
         r"\w+_ms_total=([0-9.]+) \w+_ms_max=([0-9.]+)"
     )
     memory_hb_re = re.compile(
-        r"\[([ABC])\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
+        r"\[(" + arm_cls + r")\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
         r"memory_watchdog heartbeat: private=(\d+) MB / threshold=(\d+) MB"
     )
     force_regen_re = re.compile(
-        r"\[([ABC])\] " + day + r" .* \[force_regen_trigger\]"
+        r"\[(" + arm_cls + r")\] " + day + r" .* \[force_regen_trigger\]"
     )
     recycle_re = re.compile(
-        r"\[([ABC])\] " + day + r" .* memory_recycle\[watchdog\]: "
+        r"\[(" + arm_cls + r")\] " + day + r" .* memory_recycle\[watchdog\]: "
         r"private=(\d+) MB"
     )
     with log_path.open(encoding="utf-8", errors="ignore") as f:
@@ -257,7 +321,9 @@ def _suggest_fixes(issues: dict, snaps: list[dict]) -> list[str]:
 def _render_report(day: str, snaps: list[dict], issues: dict,
                    suggestions: list[str],
                    postmortem_tail: str, divergences_tail: str,
-                   significance_tail: str) -> str:
+                   significance_tail: str,
+                   calibration_tail: str = "",
+                   judge_tail: str = "") -> str:
     """Markdown report body."""
     lines: list[str] = []
     lines.append(f"# EOD report - {day}")
@@ -350,7 +416,23 @@ def _render_report(day: str, snaps: list[dict], issues: dict,
         lines.append("- (nothing flagged — day was quiet)")
     lines.append("")
 
-    lines.append("## 6. close_postmortem tail")
+    lines.append("## 6. LLM self-confidence calibration")
+    lines.append("")
+    if calibration_tail.strip():
+        lines.append(calibration_tail.strip())
+    else:
+        lines.append("(no calibration output)")
+    lines.append("")
+
+    lines.append("## 7. LLM-as-judge commentary")
+    lines.append("")
+    if judge_tail.strip():
+        lines.append(judge_tail.strip())
+    else:
+        lines.append("(no judge output)")
+    lines.append("")
+
+    lines.append("## 8. close_postmortem tail")
     lines.append("")
     lines.append("```")
     lines.append(postmortem_tail.strip()[-4000:] or "(no postmortem output)")
@@ -401,13 +483,17 @@ def main() -> int:
     ap.add_argument("--shutdown", action="store_true",
                     help="also kill supervisor + rotate log after the "
                          "report writes")
+    ap.add_argument("--experiment", default=None,
+                    help="experiments/<name>.yaml to derive the arm scope "
+                         "from (default: legacy A/B/C)")
     args = ap.parse_args()
 
     day = args.date or date.today().isoformat()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    print(f"[eod] running for {day}")
-    snaps = _snapshot_arms()
+    arm_env = _resolve_arm_env(args.experiment)
+    print(f"[eod] running for {day}  arms={sorted(arm_env)}")
+    snaps = _snapshot_arms(arm_env)
     print(f"[eod] snapshot: {len(snaps)} arm(s) reachable")
 
     print("[eod] close_postmortem...")
@@ -418,11 +504,13 @@ def main() -> int:
     print(f"[eod] close_postmortem rc={pm_rc}")
 
     print("[eod] gate_divergences --with-forward-pnl...")
-    gd_rc, gd_out = _run(
-        [sys.executable, "scripts/gate_divergences.py",
-         "--date", day, "--with-forward-pnl"],
-        "gate_divergences",
-    )
+    gd_cmd = [sys.executable, "scripts/gate_divergences.py",
+              "--date", day, "--with-forward-pnl"]
+    if args.experiment:
+        # Pass the experiment through so gate_divergences can resolve
+        # the two arms to pair (default B/C for the legacy mode).
+        gd_cmd += ["--experiment", args.experiment]
+    gd_rc, gd_out = _run(gd_cmd, "gate_divergences")
     print(f"[eod] gate_divergences rc={gd_rc}")
 
     print(f"[eod] ab_significance --since {args.since}...")
@@ -433,8 +521,24 @@ def main() -> int:
     )
     print(f"[eod] ab_significance rc={sig_rc}")
 
+    print("[eod] calibration_curve...")
+    cal_cmd = [sys.executable, "scripts/calibration_curve.py",
+               "--date", day, "--since", args.since]
+    if args.experiment:
+        cal_cmd += ["--experiment", args.experiment]
+    cal_rc, cal_out = _run(cal_cmd, "calibration_curve")
+    print(f"[eod] calibration_curve rc={cal_rc}")
+
+    print("[eod] llm_judge_commentary...")
+    jd_cmd = [sys.executable, "scripts/llm_judge_commentary.py",
+              "--date", day]
+    if args.experiment:
+        jd_cmd += ["--experiment", args.experiment]
+    jd_rc, jd_out = _run(jd_cmd, "llm_judge_commentary")
+    print(f"[eod] llm_judge_commentary rc={jd_rc}")
+
     print("[eod] scanning log for issues...")
-    issues = _scan_issues(LOG, day)
+    issues = _scan_issues(LOG, day, sorted(arm_env))
     print(f"[eod] issues: {len(issues['memory_recycles'])} recycles, "
           f"{len(issues['jev_tail_spikes'])} Jev tails, "
           f"{len(issues['websocket_errors'])} ws errors, "
@@ -442,7 +546,7 @@ def main() -> int:
 
     suggestions = _suggest_fixes(issues, snaps)
     report = _render_report(day, snaps, issues, suggestions,
-                            pm_out, gd_out, sig_out)
+                            pm_out, gd_out, sig_out, cal_out, jd_out)
     out_path = OUT_DIR / f"{day}_eod.md"
     out_path.write_text(report, encoding="utf-8")
     print(f"[eod] wrote report -> {out_path}")

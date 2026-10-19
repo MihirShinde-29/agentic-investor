@@ -232,6 +232,120 @@ def test_block_omits_positions_with_zero_qty(tmp_path, monkeypatch):
     assert build_verdict_feedback_block(db) == ""
 
 
+def test_block_renders_when_only_new_flag_is_on(tmp_path, monkeypatch):
+    """features-v1 arm C enables VERDICT_FEEDBACK_ENABLED (no Jev
+    labeller cost). The render path must trip on this flag alone -
+    the deterministic labeller fills in verdicts without needing a
+    Jev client."""
+    monkeypatch.setenv("AGENTIC_JEV_VERDICT_ENABLED", "0")
+    monkeypatch.setenv("AGENTIC_VERDICT_FEEDBACK_ENABLED", "1")
+    db = tmp_path / "arm.db"
+    _seed_db(db, positions=[
+        {"ticker": "NVDA", "qty": 3.0, "market_value": 900.0,
+         "avg_entry_price": 295.0, "unrealized_pl_pct": 1.7},
+    ], orders=[
+        {"client_order_id": "1", "ticker": "NVDA", "side": "buy",
+         "qty": 3.0, "price": 295.0,
+         "submitted_at": "2026-09-21T18:00:00+00:00",
+         "filled_at": "2026-09-21T18:00:01+00:00", "news_ids": []},
+    ])
+    block = build_verdict_feedback_block(db)
+    assert "## 12" in block
+    assert "NVDA" in block
+    assert any(lbl in block for lbl in ("WORKING", "WRONG", "UNCLEAR",
+                                          "TOO_EARLY"))
+
+
+def _seed_skip_session(root: Path, arm_id: str, when: str, skip: dict) -> None:
+    """Lay down one session dir with an opinion_drift_skip event.
+
+    `root` is the tmp_path a test chdir'd into; the walker looks for
+    sessions under cwd-relative `out/sessions/<date>T*_<arm_id>/`.
+    """
+    from datetime import UTC, datetime
+    date = datetime.now(UTC).strftime("%Y-%m-%d")
+    sess_dir = root / "out" / "sessions" / f"{date}T090000+0000_{arm_id}"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    row = {"event": "opinion_drift_skip", "ts": when, **skip}
+    (sess_dir / "session.jsonl").write_text(
+        json.dumps(row) + "\n", encoding="utf-8",
+    )
+
+
+def test_block_renders_drift_skip_on_held_ticker(tmp_path, monkeypatch):
+    """When the arm skipped a +15pp proposal on a ticker that is now
+    up, the skip line should land with a WRONG verdict (the skip
+    cost returns)."""
+    from datetime import UTC, datetime, timedelta
+    monkeypatch.setenv("AGENTIC_VERDICT_FEEDBACK_ENABLED", "1")
+    monkeypatch.setenv("AGENTIC_JEV_VERDICT_ENABLED", "0")
+    monkeypatch.setenv("AGENTIC_ARM_ID", "T")
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "arm.db"
+    _seed_db(db, positions=[
+        {"ticker": "NVDA", "qty": 3.0, "market_value": 900.0,
+         "avg_entry_price": 295.0, "unrealized_pl_pct": 1.7},
+    ], orders=[])
+    skip_ts = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    _seed_skip_session(tmp_path, "T", skip_ts, {
+        "max_delta_ticker": "NVDA",
+        "deltas": {"NVDA": 15.0},
+    })
+    block = build_verdict_feedback_block(db)
+    assert "SKIPPED +15.0pp on NVDA" in block
+    assert "WRONG" in block
+
+
+def test_block_drops_drift_skip_on_unheld_ticker(tmp_path, monkeypatch):
+    """A skip on a ticker we don't hold has no free price lookup, so
+    it's dropped from the block instead of guessing."""
+    from datetime import UTC, datetime, timedelta
+    monkeypatch.setenv("AGENTIC_VERDICT_FEEDBACK_ENABLED", "1")
+    monkeypatch.setenv("AGENTIC_JEV_VERDICT_ENABLED", "0")
+    monkeypatch.setenv("AGENTIC_ARM_ID", "T")
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "arm.db"
+    _seed_db(db, positions=[
+        {"ticker": "NVDA", "qty": 3.0, "market_value": 900.0,
+         "avg_entry_price": 295.0, "unrealized_pl_pct": 1.7},
+    ], orders=[
+        {"client_order_id": "1", "ticker": "NVDA", "side": "buy",
+         "qty": 3.0, "price": 295.0,
+         "submitted_at": "2026-09-21T18:00:00+00:00",
+         "filled_at": "2026-09-21T18:00:01+00:00", "news_ids": []},
+    ])
+    skip_ts = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    _seed_skip_session(tmp_path, "T", skip_ts, {
+        "max_delta_ticker": "TSLA",
+        "deltas": {"TSLA": 20.0},
+    })
+    block = build_verdict_feedback_block(db)
+    assert "TSLA" not in block
+    # Header mentions SKIPPED-row semantics; a dropped skip just
+    # means no bulleted "- SKIPPED ..." row renders.
+    assert "- SKIPPED" not in block
+    # NVDA fill verdict should still land
+    assert "NVDA" in block
+
+
+def test_block_empty_when_both_flags_off(tmp_path, monkeypatch):
+    """Default state: both gates off → empty block. Keeps arms A/B of
+    features-v1 (and every reasoning-quality arm) clean."""
+    monkeypatch.setenv("AGENTIC_JEV_VERDICT_ENABLED", "0")
+    monkeypatch.setenv("AGENTIC_VERDICT_FEEDBACK_ENABLED", "0")
+    db = tmp_path / "arm.db"
+    _seed_db(db, positions=[
+        {"ticker": "NVDA", "qty": 3.0, "market_value": 900.0,
+         "avg_entry_price": 295.0, "unrealized_pl_pct": 1.7},
+    ], orders=[
+        {"client_order_id": "1", "ticker": "NVDA", "side": "buy",
+         "qty": 3.0, "price": 295.0,
+         "submitted_at": "2026-09-21T18:00:00+00:00",
+         "filled_at": "2026-09-21T18:00:01+00:00", "news_ids": []},
+    ])
+    assert build_verdict_feedback_block(db) == ""
+
+
 def test_block_respects_limit_fills(tmp_path, monkeypatch):
     """limit_fills=2 with 5 fills on the held ticker → only 2 lines."""
     monkeypatch.setenv("AGENTIC_JEV_VERDICT_ENABLED", "1")

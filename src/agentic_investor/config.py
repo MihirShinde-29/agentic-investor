@@ -30,6 +30,22 @@ class Settings(BaseSettings):
     # Local embeddings, no API key required.
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
+    # HuggingFace token (optional — only needed for gated models like
+    # finBERT-tone variants). Falls back to anonymous access when unset.
+    hf_token: str | None = None
+
+    # Finnhub (news augmentation + earnings calendar for arm F PEAD +
+    # fundamentals/catalysts for arm H). Free tier is 60 calls/min which
+    # is plenty for our cache-first access pattern.
+    finnhub_api_key: str | None = None
+
+    # xAI (Grok) — arm I social signal via native X access.
+    xai_api_key: str | None = None
+
+    # FRED (St. Louis Fed) — arm G M10 regime detector pulls yields,
+    # Fed funds, credit spreads from here.
+    fred_api_key: str | None = None
+
     # SEC EDGAR requires a descriptive User-Agent on every request.
     sec_edgar_user_agent: str = "agentic-investor (educational; you@example.com)"
 
@@ -59,14 +75,27 @@ class Settings(BaseSettings):
     alpaca_api_key: str | None = None
     alpaca_api_secret: str | None = None
     alpaca_paper: bool = True
-    # Additional Alpaca paper accounts for parallel-arm A/B/C testing (M13).
-    # All arms consume the same news stream and market state, but each
-    # holds its own book — arm-to-arm P/L deltas are honest apples-to-apples.
-    # Leave blank when not running experiments.
+    # Additional Alpaca paper accounts for parallel-arm testing. Started as
+    # a 3-account (A/B/C) layout under M13; extended to 9 accounts for the
+    # 2026-10 features-v1 experiment. Each arm holds its own book so
+    # per-arm P&L deltas stay honest apples-to-apples. Leave blank when
+    # not running an experiment that uses the slot.
     alpaca_api_key_b: str | None = None
     alpaca_api_secret_b: str | None = None
     alpaca_api_key_c: str | None = None
     alpaca_api_secret_c: str | None = None
+    alpaca_api_key_d: str | None = None
+    alpaca_api_secret_d: str | None = None
+    alpaca_api_key_e: str | None = None
+    alpaca_api_secret_e: str | None = None
+    alpaca_api_key_f: str | None = None
+    alpaca_api_secret_f: str | None = None
+    alpaca_api_key_g: str | None = None
+    alpaca_api_secret_g: str | None = None
+    alpaca_api_key_h: str | None = None
+    alpaca_api_secret_h: str | None = None
+    alpaca_api_key_i: str | None = None
+    alpaca_api_secret_i: str | None = None
 
 
 @lru_cache

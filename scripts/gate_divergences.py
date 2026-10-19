@@ -1,9 +1,15 @@
-"""Emit a JSONL log of B/C materiality-gate divergences.
+"""Emit a JSONL log of per-arm-pair materiality-gate divergences.
 
-Parses `out/logs/experiment.out` for arm B laya_materiality_gate and
-arm C jev_materiality_gate events, pairs them by (n_headlines,
-timestamp proximity <=15s), and writes one JSONL row per divergent
-pair to `out/analytics/gate_divergences_<date>.jsonl`.
+Parses `out/logs/experiment.out` for two arms' materiality gate events,
+pairs them by (n_headlines, timestamp proximity <=15s), and writes one
+JSONL row per divergent pair to
+`out/analytics/gate_divergences_<date>.jsonl`.
+
+Default pair is the reasoning-quality lineup: arm B's laya gate against
+arm C's jev gate. Pass `--pair X,Y` (or `--experiment features-v1`) to
+compare any two Jev arms in the 9-arm features-v1 run - the parser is
+gate-kind agnostic, so (e.g.) B vs G compares plain Jev against Jev +
+regime-agent gating and the structure of the output stays the same.
 
 Roadmap item #11 from docs/INTERVIEW_NOTES.md, promoted after Mon
 2026-09-28 open showed ~30% B/C disagreement rate on shared batches
@@ -12,10 +18,12 @@ offline / add-only version of the recorder (no arm-code changes,
 respects the mid-week freeze rule).
 
 Usage:
-    python scripts/gate_divergences.py                       # today
+    python scripts/gate_divergences.py                       # today, B vs C
     python scripts/gate_divergences.py --date 2026-09-28
     python scripts/gate_divergences.py --stdout              # skip file
     python scripts/gate_divergences.py --with-forward-pnl    # ex-post score
+    python scripts/gate_divergences.py --pair B,G            # Jev vs regime
+    python scripts/gate_divergences.py --experiment features-v1 --pair B,G
 
 With `--with-forward-pnl`, each divergence is additionally scored by
 pulling Alpaca 1-min bars for the tickers the acting arm actually
@@ -37,20 +45,23 @@ from pathlib import Path
 LOG = Path("out/logs/experiment.out")
 OUT_DIR = Path("out/analytics")
 
-GATE_RE = re.compile(
-    r"^\[([BC])\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),\d{3} .*"
-    r"\[(laya_materiality_gate|jev_materiality_gate)\] "
-    r"material=(True|False) confidence=([0-9.]+) "
-    r"from_(?:laya|jev)=(?:True|False) n_headlines=(\d+)"
-)
+def _gate_re(pair: tuple[str, str]) -> re.Pattern[str]:
+    cls = "[" + "".join(sorted(set(pair))) + "]"
+    return re.compile(
+        r"^\[(" + cls + r")\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),\d{3} .*"
+        r"\[(laya_materiality_gate|jev_materiality_gate)\] "
+        r"material=(True|False) confidence=([0-9.]+) "
+        r"from_(?:laya|jev)=(?:True|False) n_headlines=(\d+)"
+    )
 
-# Order submissions on the acting arm, used by the optional
-# forward-P&L scorer.
-ORDER_RE = re.compile(
-    r"^\[([BC])\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),\d{3} .*"
-    r"\[order_submitted\] ticker=([A-Z][A-Z0-9.\-]+) side=(buy|sell) "
-    r"qty=([0-9.]+)"
-)
+
+def _order_re(pair: tuple[str, str]) -> re.Pattern[str]:
+    cls = "[" + "".join(sorted(set(pair))) + "]"
+    return re.compile(
+        r"^\[(" + cls + r")\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),\d{3} .*"
+        r"\[order_submitted\] ticker=([A-Z][A-Z0-9.\-]+) side=(buy|sell) "
+        r"qty=([0-9.]+)"
+    )
 
 # Batches close within a few seconds across arms; 15s is generous
 # enough to survive news-bus jitter but tight enough that we don't
@@ -69,14 +80,16 @@ FORWARD_WINDOW_MIN = 15
 EXTRA_FORWARD_WINDOWS_MIN = (5, 30)
 
 
-def _parse_events(path: Path, day: str) -> list[dict]:
+def _parse_events(path: Path, day: str,
+                  pair: tuple[str, str]) -> list[dict]:
     events: list[dict] = []
     if not path.exists():
         print(f"log not found: {path}", file=sys.stderr)
         return events
+    gate_re = _gate_re(pair)
     with path.open(encoding="utf-8", errors="ignore") as f:
         for line in f:
-            m = GATE_RE.match(line)
+            m = gate_re.match(line)
             if not m:
                 continue
             arm, d, hms, gate, mat, conf, n = m.groups()
@@ -93,8 +106,18 @@ def _parse_events(path: Path, day: str) -> list[dict]:
     return events
 
 
-def _pair(events: list[dict]) -> tuple[list[dict], int, int]:
-    """Return (divergent_pairs, total_pairs, agree_count)."""
+def _pair(events: list[dict],
+          pair: tuple[str, str]) -> tuple[list[dict], int, int]:
+    """Return (divergent_pairs, total_pairs, agree_count).
+
+    `pair = (left, right)`: the first id is the anchor the second is
+    matched against. Field names in the divergence row stay
+    `laya_*`/`jev_*` for schema stability (the dashboard, EOD scanner,
+    and historical reports all read those keys); when both arms run a
+    Jev gate (features-v1), `laya_*` carries left's reading and `jev_*`
+    carries right's.
+    """
+    left, right = pair
     by_n: dict[int, list[dict]] = defaultdict(list)
     for e in events:
         by_n[e["n_headlines"]].append(e)
@@ -105,11 +128,11 @@ def _pair(events: list[dict]) -> tuple[list[dict], int, int]:
         group.sort(key=lambda x: x["ts"])
         used = [False] * len(group)
         for i, e in enumerate(group):
-            if e["arm"] != "B" or used[i]:
+            if e["arm"] != left or used[i]:
                 continue
             best_j, best_dt = None, PAIR_WINDOW_SEC + 1
             for j, o in enumerate(group):
-                if o["arm"] != "C" or used[j]:
+                if o["arm"] != right or used[j]:
                     continue
                 dt = abs((o["ts"] - e["ts"]).total_seconds())
                 if dt <= PAIR_WINDOW_SEC and dt < best_dt:
@@ -130,21 +153,23 @@ def _pair(events: list[dict]) -> tuple[list[dict], int, int]:
                 "laya_conf": e["confidence"],
                 "jev_material": c["material"],
                 "jev_conf": c["confidence"],
-                "acting_arm": "B" if e["material"] else "C",
+                "acting_arm": left if e["material"] else right,
                 "pair_gap_sec": round(best_dt, 2),
             })
     divergent.sort(key=lambda x: x["ts"])
     return divergent, total, agree
 
 
-def _parse_orders(path: Path, day: str) -> list[dict]:
-    """order_submitted events on arm B or C for the given day."""
+def _parse_orders(path: Path, day: str,
+                  pair: tuple[str, str]) -> list[dict]:
+    """order_submitted events on the paired arms for the given day."""
     rows: list[dict] = []
     if not path.exists():
         return rows
+    order_re = _order_re(pair)
     with path.open(encoding="utf-8", errors="ignore") as f:
         for line in f:
-            m = ORDER_RE.match(line)
+            m = order_re.match(line)
             if not m:
                 continue
             arm, d, hms, ticker, side, qty = m.groups()
@@ -181,29 +206,43 @@ class _BarFetcher:
         self._client = StockHistoricalDataClient(api_key=key, secret_key=secret)
         self._cache: dict[tuple[str, datetime], float | None] = {}
 
-    def close_at(self, ticker: str, ts: datetime) -> float | None:
+    def close_at(
+        self, ticker: str, ts: datetime, fallback_forward: bool = False,
+    ) -> float | None:
         """Last 1-min bar close at or just before `ts`. Accepts naive
         timestamps as US/Eastern (that's what the arm log emits);
-        converts to UTC for the Alpaca call. Returns None on miss."""
+        converts to UTC for the Alpaca call. Returns None on miss.
+
+        `fallback_forward=True` extends the lookup to the first bar at
+        or after `ts` within ~10 min if the exact minute has no print.
+        Use this for the entry price only - IEX pre-market (before
+        09:30 ET) is sparse enough that many tickers have zero bars
+        before the open, and we want "entry = first-available print"
+        semantics there. Exit-window lookups keep the strict default:
+        a T+5 that falls back to T+9 would silently distort the win/
+        loss ledger.
+        """
         import zoneinfo
         et = zoneinfo.ZoneInfo("America/New_York")
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=et)
         ts_utc = ts.astimezone(UTC)
         minute = ts_utc.replace(second=0, microsecond=0)
-        key = (ticker, minute)
+        key = (ticker, minute, fallback_forward)
         if key in self._cache:
             return self._cache[key]
         try:
             from alpaca.data.requests import StockBarsRequest
             from alpaca.data.timeframe import TimeFrame
-            # Pull a window around the minute to tolerate missing bars
-            # (sparse trades at open / halts).
+            # Default to a tight +/- 2 min window. The entry-price case
+            # widens the forward side to 10 min so a pre-market gate
+            # can snap to the open print.
+            end_offset = 10 if fallback_forward else 2
             req = StockBarsRequest(
                 symbol_or_symbols=ticker,
                 timeframe=TimeFrame.Minute,
                 start=minute - timedelta(minutes=2),
-                end=minute + timedelta(minutes=2),
+                end=minute + timedelta(minutes=end_offset),
                 feed="iex",
             )
             resp = self._client.get_stock_bars(req)
@@ -211,14 +250,20 @@ class _BarFetcher:
             if not bars:
                 self._cache[key] = None
                 return None
-            # Pick the latest bar with timestamp <= minute+1 (so the bar
-            # that COVERS our target).
             match = None
             cutoff = minute + timedelta(minutes=1)
             for b in bars:
                 b_min = b.timestamp if b.timestamp.tzinfo else b.timestamp.replace(tzinfo=UTC)
                 if b_min <= cutoff:
                     match = b
+            if match is None and fallback_forward:
+                # No bar covers the exact minute. Pick the next-available
+                # print (bars are already sorted by Alpaca).
+                for b in bars:
+                    b_min = b.timestamp if b.timestamp.tzinfo else b.timestamp.replace(tzinfo=UTC)
+                    if b_min > cutoff:
+                        match = b
+                        break
             price = float(match.close) if match is not None else None
             self._cache[key] = price
             return price
@@ -254,7 +299,10 @@ def _score_divergence(
     priced_by_window = {w: 0 for w in windows}
     notional = 0.0
     for o in fired:
-        entry = fetcher.close_at(o["ticker"], gate_ts)
+        # Entry snaps forward if the exact gate-minute has no IEX
+        # print (common for pre-market gates on low-volume names);
+        # exits stay strict so T+5 means T+5.
+        entry = fetcher.close_at(o["ticker"], gate_ts, fallback_forward=True)
         if entry is None:
             continue
         notional += entry * o["qty"]
@@ -276,6 +324,35 @@ def _score_divergence(
     return out
 
 
+def _resolve_pair(experiment: str | None,
+                  pair_arg: str | None) -> tuple[str, str]:
+    """Resolve the two arm-ids this run compares.
+
+    Explicit `--pair X,Y` always wins. With `--experiment NAME` and no
+    pair, picks the first two arms from the manifest in listed order -
+    for features-v1 that's A,B; the user usually wants B,C or B,G so
+    the explicit form is the healthier default. Falls back to legacy
+    (B, C) in all other cases.
+    """
+    if pair_arg:
+        parts = [p.strip() for p in pair_arg.split(",") if p.strip()]
+        if len(parts) != 2:
+            raise SystemExit(
+                f"--pair must be two comma-separated arm ids, got {pair_arg!r}"
+            )
+        return parts[0], parts[1]
+    if experiment:
+        try:
+            from agentic_investor.experiments.manifest import load_experiment
+            exp = load_experiment(experiment)
+            arm_ids = [a.arm_id for a in exp.arms]
+            if len(arm_ids) >= 2:
+                return arm_ids[0], arm_ids[1]
+        except Exception:  # noqa: BLE001
+            pass
+    return ("B", "C")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=None,
@@ -285,25 +362,33 @@ def main() -> int:
     ap.add_argument("--with-forward-pnl", action="store_true",
                     help="also mark each divergence to T+15min using "
                          "Alpaca 1-min bars (needs ALPACA_API_KEY env)")
+    ap.add_argument("--pair", default=None,
+                    help="two comma-separated arm ids to compare "
+                         "(default: B,C)")
+    ap.add_argument("--experiment", default=None,
+                    help="experiment manifest to resolve default pair "
+                         "from when --pair is omitted")
     args = ap.parse_args()
 
+    pair = _resolve_pair(args.experiment, args.pair)
     day = args.date or date.today().isoformat()
-    events = _parse_events(LOG, day)
+    events = _parse_events(LOG, day, pair)
     if not events:
-        print(f"no gate events for {day}")
+        print(f"no gate events for {day} (pair={pair[0]}/{pair[1]})")
         return 1
 
-    divergent, total, agree = _pair(events)
-    print(f"date: {day}")
+    divergent, total, agree = _pair(events, pair)
+    left, right = pair
+    print(f"date: {day}  pair: {left} vs {right}")
     print(f"gates: {len(events)} "
-          f"({sum(1 for e in events if e['arm']=='B')} B, "
-          f"{sum(1 for e in events if e['arm']=='C')} C)")
+          f"({sum(1 for e in events if e['arm']==left)} {left}, "
+          f"{sum(1 for e in events if e['arm']==right)} {right})")
     print(f"paired: {total}  agree: {agree}  "
           f"diverge: {len(divergent)}  "
           f"({100*len(divergent)/max(1,total):.1f}%)")
 
     if args.with_forward_pnl and divergent:
-        orders = _parse_orders(LOG, day)
+        orders = _parse_orders(LOG, day, pair)
         fetcher: _BarFetcher | None
         try:
             fetcher = _BarFetcher()

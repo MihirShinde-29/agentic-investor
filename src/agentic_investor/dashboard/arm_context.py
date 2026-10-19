@@ -9,7 +9,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class ArmSpec:
     arm_id: str
-    alpaca_account: str  # "primary" | "secondary" | "tertiary"
+    alpaca_account: str  # one of the 9 _VALID_ACCOUNTS slots (manifest.py)
     db_url: str          # sqlite:///out/experiments/{name}/{arm_id}.db
 
 

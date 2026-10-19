@@ -25,7 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-_VALID_ACCOUNTS = ("primary", "secondary", "tertiary")
+_VALID_ACCOUNTS = (
+    "primary", "secondary", "tertiary", "quaternary", "quinary",
+    "senary", "septenary", "octonary", "nonary",
+)
 
 
 @dataclass
@@ -33,7 +36,7 @@ class ArmSpec:
     """One arm of an experiment: which broker + which config overrides."""
 
     arm_id: str
-    alpaca_account: str = "primary"  # "primary" | "secondary" | "tertiary"
+    alpaca_account: str = "primary"  # one of _VALID_ACCOUNTS (9 slots)
     config_diff: dict[str, Any] = field(default_factory=dict)
     # Extra env vars to set on this arm's subprocess. For env-controlled
     # feature flags that don't have a corresponding LoopConfig knob

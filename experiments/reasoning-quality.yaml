@@ -53,6 +53,19 @@ arms:
       # pattern) so it's now off. Whipsaw guard also off to isolate
       # the gate-model effect; can turn back on next week if the
       # Laya arm needs the same reversal protection C has.
+      #
+      # Luna swap attempted Mon 2026-10-12 and reverted the same
+      # morning. gpt-5.6-luna rejects every call with "Function tools
+      # with reasoning_effort are not supported for gpt-5.6-luna in
+      # /v1/chat/completions. To use function tools, use /v1/responses
+      # or set reasoning_effort to 'none'." LiteLLM injects a non-none
+      # reasoning_effort for gpt-5.x models, and instructor's tool-use
+      # path hits chat/completions. Two viable fixes - route Luna to
+      # the Responses API, or special-case reasoning_effort='none' in
+      # the LLM client - neither of which we had time to do at open.
+      # Rolled B back to gpt-4o-mini so today's Laya-gate data is
+      # still clean. Revisit the Luna swap when there's time to make
+      # the endpoint change.
     alpaca_account: secondary
     config_diff: {}
     env:

@@ -95,8 +95,8 @@ def test_allocation_accepts_weights_summing_to_100():
 
 
 def test_allocation_rejects_weights_wildly_outside_repair_band():
-    # 200% is well beyond the [90, 115] repair band; must reject hard.
-    with pytest.raises(ValidationError, match="outside repair band"):
+    # 200% is well beyond the [70, 120] repair band; must reject hard.
+    with pytest.raises(ValidationError, match=r"weights sum to .*repair band"):
         Allocation(
             positions=[_pos("AAPL", 100), _pos("NVDA", 100)],
             cash_pct=0,
@@ -141,6 +141,27 @@ def test_allocation_folds_cash_pct_named_pseudo_position():
     })
     assert [p.ticker for p in a.positions] == ["MSFT"]
     assert a.cash_pct == 30
+
+
+def test_allocation_folds_cash_position_with_sibling_cash_fields():
+    # 2026-10-07 B failure: LLM emitted a Position with ticker='cash' that
+    # had NO weight_pct/dollars/rationale and instead carried cash_pct and
+    # cash_dollars as sibling fields on the Position dict itself. Previous
+    # fold only looked at weight_pct/dollars, saw 0, skipped, and the
+    # phantom row then failed Position validation (3 missing fields).
+    a = Allocation.model_validate({
+        "positions": [
+            {"ticker": "MSFT", "weight_pct": 50, "dollars": 5000, "rationale": "x"},
+            {"ticker": "META", "weight_pct": 30, "dollars": 3000, "rationale": "x"},
+            {"ticker": "cash", "cash_pct": 20, "cash_dollars": 2000},
+        ],
+        "cash_pct": 0,
+        "cash_dollars": 0,
+        "portfolio_rationale": "x",
+    })
+    assert [p.ticker for p in a.positions] == ["MSFT", "META"]
+    assert a.cash_pct == 20
+    assert a.cash_dollars == 2000
 
 
 def test_allocation_folds_cash_pseudo_position_summing_when_no_cash_pct():

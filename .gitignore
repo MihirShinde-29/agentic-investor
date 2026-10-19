@@ -29,6 +29,17 @@ out/eval/*
 # Caches
 .pytest_cache/
 .ruff_cache/
+.cache/
+
+# Local scratchpad + editor state
+scratch/
+.claude/
+
+# SQLite journal files (we gitignore *.db but not the WAL/SHM
+# siblings that sqlite3 creates alongside each DB).
+*.db-shm
+*.db-wal
+*.db-journal
 
 # Local flyctl/session log dumps (created for offline analysis).
 session_*.log

@@ -154,15 +154,25 @@ def _resolve_arm_session_dirs(arm_id: str) -> list[Path]:
     root = Path("out/sessions")
     if not root.exists():
         return []
-    from datetime import UTC as _UTC
+    # "Today" is the current ET trading day. Session dir names are UTC
+    # timestamps, so a dir launched 20:00 ET lives under tomorrow's UTC
+    # date; filtering by UTC-date prefix drops it from today's view.
+    # Use the session.jsonl mtime in ET instead, which is naturally
+    # anchored to when the arm is actually writing events.
     from datetime import datetime as _dt
-    today_prefix = _dt.now(_UTC).date().isoformat()
+    from zoneinfo import ZoneInfo
+    _ET = ZoneInfo("America/New_York")
+    today_et = _dt.now(_ET).date()
     hits: list[Path] = []
     for d in sorted(root.iterdir(), key=lambda p: p.name):
-        if not d.name.startswith(today_prefix):
-            continue
         jl = d / "session.jsonl"
         if not jl.exists():
+            continue
+        try:
+            mtime_et = _dt.fromtimestamp(jl.stat().st_mtime, _ET).date()
+        except OSError:
+            continue
+        if mtime_et != today_et:
             continue
         # Match arm by directory suffix first (fast); fall back to
         # peeking the first few lines if the naming convention changes.
@@ -1032,8 +1042,18 @@ def create_app(
                     except _json.JSONDecodeError:
                         continue
         rows.sort(key=lambda r: r.get("ts", ""), reverse=True)
-        b_fires = sum(1 for r in rows if r.get("acting_arm") == "B")
-        c_fires = sum(1 for r in rows if r.get("acting_arm") == "C")
+        # Count fires per acting-arm so the summary tracks whichever
+        # pair gate_divergences.py was last run against. Legacy keys
+        # `b_fires_c_abstains` / `c_fires_b_abstains` stay populated so
+        # the current frontend keeps rendering on reasoning-quality
+        # (pair=B,C); for other pairs the per-arm dict is the truth.
+        pair_fires: dict[str, int] = {}
+        for r in rows:
+            arm = r.get("acting_arm")
+            if arm:
+                pair_fires[arm] = pair_fires.get(arm, 0) + 1
+        b_fires = pair_fires.get("B", 0)
+        c_fires = pair_fires.get("C", 0)
 
         def _agg(window_min: int) -> tuple[int, float]:
             key = f"acting_arm_pnl_{window_min}min_usd"
@@ -1048,6 +1068,7 @@ def create_app(
             "total": len(rows),
             "b_fires_c_abstains": b_fires,
             "c_fires_b_abstains": c_fires,
+            "pair_fires": pair_fires,
             "with_forward_pnl": n15,
             "net_forward_pnl_usd": net15,
             "with_forward_pnl_5min": n5,
@@ -1070,8 +1091,10 @@ def create_app(
                     / "out" / "logs" / "experiment.out")
         if not log_path.exists():
             return {"arms": []}
+        _, arm_ids = _active_exp_scope()
+        arm_cls = "[" + "".join(sorted(set(arm_ids))) + "]"
         hb_re = _re.compile(
-            r"\[([ABC])\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
+            r"\[(" + arm_cls + r")\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
             r"memory_watchdog heartbeat: private=(\d+) MB / threshold=(\d+) MB"
         )
         latest: dict[str, dict] = {}
@@ -1146,6 +1169,21 @@ def create_app(
             return {"symbol": sym, "period": period, "points": [],
                     "error": str(e)}
 
+    def _active_exp_scope() -> tuple[Path, list[str]]:
+        """Resolve (exp_dir, arm_ids) for the running experiment.
+
+        Falls back to the three-arm reasoning-quality lineup when no
+        experiment is attached - preserves the old dashboard behavior
+        from before features-v1 so stale URLs still render.
+        """
+        root = Path(__file__).resolve().parents[3]
+        exp = app.state.experiment
+        if exp is None:
+            exp_dir = root / "out" / "experiments" / "reasoning-quality"
+            return exp_dir, ["A", "B", "C"]
+        exp_dir = root / "out" / "experiments" / exp.name
+        return exp_dir, [a.arm_id for a in exp.arms]
+
     @app.get("/api/experiment/compare/orders")
     def experiment_compare_orders(date_str: str | None = None) -> dict:
         """Today's filled orders across all arms, flat list. Used by
@@ -1156,10 +1194,9 @@ def create_app(
         from datetime import date as _date
 
         day = date_str or _date.today().isoformat()
-        root = Path(__file__).resolve().parents[3]
-        exp_dir = root / "out" / "experiments" / "reasoning-quality"
+        exp_dir, arm_ids = _active_exp_scope()
         orders: list[dict] = []
-        for arm in ("A", "B", "C"):
+        for arm in arm_ids:
             db = exp_dir / f"{arm}.db"
             if not db.exists():
                 continue
@@ -1199,10 +1236,9 @@ def create_app(
         from datetime import date as _date
 
         day = date_str or _date.today().isoformat()
-        root = Path(__file__).resolve().parents[3]
-        exp_dir = root / "out" / "experiments" / "reasoning-quality"
+        exp_dir, arm_ids = _active_exp_scope()
         rows: list[dict] = []
-        for arm in ("A", "B", "C"):
+        for arm in arm_ids:
             db = exp_dir / f"{arm}.db"
             if not db.exists():
                 continue
@@ -1294,8 +1330,15 @@ def create_app(
                     / "out" / "logs" / "experiment.out")
         if not log_path.exists():
             return {"date": day, "jev": [], "laya": []}
+        _, arm_ids = _active_exp_scope()
+        # Narrow the arm character class to the gated arms. A is the
+        # finBERT-only baseline today and never emits a laya/jev line;
+        # keeping it out of the class prevents false positives on any
+        # future bracketed tag that happens to start with "A".
+        gated = [a for a in arm_ids if a != "A"] or arm_ids
+        arm_cls = "[" + "".join(sorted(set(gated))) + "]"
         gate_re = _re.compile(
-            r"\[([BC])\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
+            r"\[(" + arm_cls + r")\] " + day + r" (\d{2}:\d{2}:\d{2}),\d+ .*"
             r"\[(laya|jev)_materiality_gate\] .* "
             r"n_headlines=(\d+) .*"
             r"\w+_ms_total=([0-9.]+) \w+_ms_max=([0-9.]+)"

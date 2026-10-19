@@ -62,11 +62,14 @@ arms:
 def test_rejects_unknown_account(tmp_path):
     from agentic_investor.experiments.manifest import load_experiment
 
+    # "denary" (10th) is one past the registered nonary slot and
+    # intentionally not a real account; use it as the invalid stand-in
+    # so this test survives any future resolver extension.
     yml = tmp_path / "bad.yaml"
     yml.write_text("""
 name: bad
 arms:
-  A: { alpaca_account: quaternary }
+  A: { alpaca_account: denary }
 """.strip())
     with pytest.raises(ValueError, match="must be one of"):
         load_experiment(str(yml))

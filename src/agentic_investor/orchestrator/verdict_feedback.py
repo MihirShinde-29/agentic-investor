@@ -13,20 +13,32 @@ Scope for MVP:
 - Empty output (no held positions, or flag off) returns "" so the
   caller can `if verdict_block:` around the append.
 
-Verdict labels come from `jev_client.verdict_for_trade` which is
-itself flag-gated + falls back deterministically. So the render path
-runs whether or not Jev is enabled; the difference is who assigns
-the label.
+Two flags gate this module:
+- `AGENTIC_VERDICT_FEEDBACK_ENABLED` (new, features-v1 arm C): the
+  dedicated render switch. Turning it on uses the deterministic
+  labeller in `jev_client._deterministic_verdict` - no Jev API cost.
+- `AGENTIC_JEV_VERDICT_ENABLED` (legacy): also activates rendering AND
+  swaps the labeller to a Jev call. More nuanced labels, ~$0.001 per
+  fill per regen. Either flag alone is enough to render; both on =
+  Jev-labeled verdicts.
 """
 
 from __future__ import annotations
 
+import glob
+import json
 import logging
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# Drift-skip rendering caps - tight so the block stays under its
+# ~280-token budget alongside up to 8 fill verdicts.
+_DRIFT_SKIP_LOOKBACK_MIN = 60
+_DRIFT_SKIP_RENDER_LIMIT = 6
 
 
 def _fetch_open_position_fills(
@@ -112,6 +124,99 @@ def _latest_positions_from_snapshots(db_path: Path) -> list[dict]:
     return parsed if isinstance(parsed, list) else []
 
 
+def _load_recent_drift_skips(arm_id: str, now: datetime) -> list[dict]:
+    """Walk today's session.jsonl files for this arm, return
+    opinion_drift_skip events in the last _DRIFT_SKIP_LOOKBACK_MIN
+    minutes (oldest first).
+
+    Session dirs follow the opening_intent convention
+    `out/sessions/<today>T*_<arm_id>/session.jsonl`; a session can
+    be split across dirs if the arm restarted mid-day, so we read
+    all of them in time order.
+    """
+    today = now.strftime("%Y-%m-%d")
+    cutoff_s = _DRIFT_SKIP_LOOKBACK_MIN * 60
+    skips: list[dict] = []
+    for d in sorted(glob.glob(f"out/sessions/{today}T*_{arm_id}/")):
+        path = os.path.join(d, "session.jsonl")
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if r.get("event") != "opinion_drift_skip":
+                        continue
+                    ts_raw = r.get("ts") or ""
+                    try:
+                        ts = datetime.fromisoformat(
+                            ts_raw.replace("Z", "+00:00"),
+                        )
+                    except (ValueError, AttributeError):
+                        continue
+                    if (now - ts).total_seconds() > cutoff_s:
+                        continue
+                    skips.append({**r, "_ts": ts})
+        except OSError:
+            continue
+    skips.sort(key=lambda r: r.get("ts", ""))
+    return skips
+
+
+def _render_drift_skip_lines(
+    skips: list[dict],
+    unrealized_by_ticker: dict[str, float],
+    now: datetime,
+) -> list[str]:
+    """Render up to _DRIFT_SKIP_RENDER_LIMIT one-liners.
+
+    For each skip picks the ticker with the biggest proposed delta
+    (max_delta_ticker if the event carried one, else argmax of
+    deltas). Only renders when that ticker is currently held - no
+    held position means no cheap "where did price go" lookup.
+    """
+    lines: list[str] = []
+    for s in reversed(skips):
+        if len(lines) >= _DRIFT_SKIP_RENDER_LIMIT:
+            break
+        deltas = s.get("deltas") or {}
+        pick = s.get("max_delta_ticker") or ""
+        if not pick or pick == "?":
+            if not deltas:
+                continue
+            pick = max(deltas, key=lambda t: abs(float(deltas[t] or 0)))
+        pick_u = str(pick).upper()
+        if pick_u not in unrealized_by_ticker:
+            continue
+        delta_pp = float(deltas.get(pick, 0) or 0)
+        pnl_pct = unrealized_by_ticker[pick_u]
+        age_min = max(0.0, (now - s["_ts"]).total_seconds() / 60.0)
+        # Verdict: skip is WORKING if the direction we blocked would
+        # have moved against us, WRONG if it would have paid off.
+        # Positive delta_pp = you wanted to add; held is now up =
+        # the skip cost you returns.
+        skip_label = "UNCLEAR"
+        if delta_pp > 0 and pnl_pct >= 0.5:
+            skip_label = "WRONG"       # should have added
+        elif delta_pp > 0 and pnl_pct <= -0.5:
+            skip_label = "WORKING"     # add would have bled
+        elif delta_pp < 0 and pnl_pct <= -0.5:
+            skip_label = "WRONG"       # should have trimmed
+        elif delta_pp < 0 and pnl_pct >= 0.5:
+            skip_label = "WORKING"     # trim would have missed upside
+        lines.append(
+            f"- SKIPPED {delta_pp:+.1f}pp on {pick_u} {age_min:.0f}m ago "
+            f"-> {pnl_pct:+.2f}% now: {skip_label}"
+        )
+    return lines
+
+
 def build_verdict_feedback_block(
     db_path: Path,
     limit_fills: int = 8,
@@ -126,9 +231,11 @@ def build_verdict_feedback_block(
     on held names within the DB history, verdict flag off entirely).
     """
     from agentic_investor.flags import flags
-    if not flags.JEV_VERDICT_ENABLED:
-        # No block at all when the flag is off. Arm A stays clean;
-        # only arm B (or any arm with the flag on) sees the section.
+    if not (flags.VERDICT_FEEDBACK_ENABLED or flags.JEV_VERDICT_ENABLED):
+        # No block at all unless at least one of the two gates is on.
+        # Features-v1 arm C flips VERDICT_FEEDBACK_ENABLED (cheap
+        # deterministic labels); legacy JEV_VERDICT_ENABLED still works
+        # and additionally swaps labels to Jev.
         return ""
     positions = _latest_positions_from_snapshots(db_path)
     if not positions:
@@ -140,9 +247,10 @@ def build_verdict_feedback_block(
     if not held:
         return ""
 
+    # Fills may be empty on a thin-news day where the arm placed no
+    # new trades but has still drift-skipped - don't bail yet, let
+    # the drift-skip renderer have its shot too.
     fills = _fetch_open_position_fills(db_path, held, limit_fills)
-    if not fills:
-        return ""
 
     unrealized_by_ticker = {
         str(p.get("ticker", "")).upper():
@@ -180,7 +288,20 @@ def build_verdict_feedback_block(
             f"-> {pnl_pct:+.2f}% now: {v.label}{news_hint}"
         )
 
-    if not lines:
+    # Drift-skip verdicts: proposals the LLM made but opinion_drift
+    # blocked. Only tickers we currently hold get a verdict (free
+    # price lookup via unrealized P&L); non-held picks are dropped.
+    arm_id = os.environ.get("AGENTIC_ARM_ID") or "solo"
+    skip_lines: list[str] = []
+    try:
+        skips = _load_recent_drift_skips(arm_id, now)
+        skip_lines = _render_drift_skip_lines(
+            skips, unrealized_by_ticker, now,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.debug("drift-skip rendering failed: %s", e)
+
+    if not lines and not skip_lines:
         return ""
 
     # Compact per-regen summary of which labels the LLM will see -
@@ -189,19 +310,27 @@ def build_verdict_feedback_block(
     # X" against "LLM proposed reversal on X next regen." Info-level
     # so it lands in experiment.out; no session in scope here.
     from collections import Counter
+    all_lines = lines + skip_lines
     label_counts = Counter(line.rsplit(": ", 1)[-1].split(" ")[0]
-                           for line in lines)
-    tickers = [line.split()[3] for line in lines if len(line.split()) > 3]
+                           for line in all_lines)
     logger.info(
-        "verdict_feedback_block rendered: n_lines=%d labels=%s tickers=%s",
-        len(lines), dict(label_counts), tickers,
+        "verdict_feedback_block rendered: fills=%d skips=%d labels=%s",
+        len(lines), len(skip_lines), dict(label_counts),
     )
 
-    return (
+    body = (
         "## 12. Recent decision verdicts (self-attribution feedback)\n"
-        "Your recent fills, evaluated against their current P&L. "
-        "WORKING = thesis validated, WRONG = thesis contradicted, "
-        "UNCLEAR = chop, TOO_EARLY = less than 30 minutes elapsed. "
-        "Use this to update your conviction on similar current calls.\n"
-        + "\n".join(lines)
+        "Your recent fills + drift-skipped proposals, scored against "
+        "current P&L. WORKING = thesis validated, WRONG = thesis "
+        "contradicted, UNCLEAR = chop, TOO_EARLY = <30 min elapsed. "
+        "For SKIPPED rows: WORKING = the skip saved you from a loss, "
+        "WRONG = the skip cost you a gain. Use this to update your "
+        "conviction on similar current calls.\n"
     )
+    if lines:
+        body += "\n".join(lines)
+    if skip_lines:
+        if lines:
+            body += "\n"
+        body += "\n".join(skip_lines)
+    return body

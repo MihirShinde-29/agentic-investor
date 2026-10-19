@@ -98,18 +98,30 @@ class PaperBroker(Protocol):
 class AlpacaPaperBroker:
     """Concrete PaperBroker backed by alpaca-py's TradingClient.
 
-    `account` selects which paper account's credentials to use:
-      - "primary"   -> ALPACA_API_KEY   / ALPACA_API_SECRET
-      - "secondary" -> ALPACA_API_KEY_B / ALPACA_API_SECRET_B
-      - "tertiary"  -> ALPACA_API_KEY_C / ALPACA_API_SECRET_C
-    Secondary and tertiary are the extra paper accounts used by the
-    parallel-arm A/B/C experiment framework (M13).
+    `account` selects which paper account's credentials to use. Nine
+    slots are available (M13 started at three; the 2026-10 features-v1
+    experiment extended to nine):
+      - "primary"    -> ALPACA_API_KEY   / ALPACA_API_SECRET
+      - "secondary"  -> ALPACA_API_KEY_B / ALPACA_API_SECRET_B
+      - "tertiary"   -> ALPACA_API_KEY_C / ALPACA_API_SECRET_C
+      - "quaternary" -> ALPACA_API_KEY_D / ALPACA_API_SECRET_D
+      - "quinary"    -> ALPACA_API_KEY_E / ALPACA_API_SECRET_E
+      - "senary"     -> ALPACA_API_KEY_F / ALPACA_API_SECRET_F
+      - "septenary"  -> ALPACA_API_KEY_G / ALPACA_API_SECRET_G
+      - "octonary"   -> ALPACA_API_KEY_H / ALPACA_API_SECRET_H
+      - "nonary"     -> ALPACA_API_KEY_I / ALPACA_API_SECRET_I
     """
 
     _ACCOUNT_ENV = {
-        "primary":   ("alpaca_api_key",   "alpaca_api_secret",   ""),
-        "secondary": ("alpaca_api_key_b", "alpaca_api_secret_b", "_B"),
-        "tertiary":  ("alpaca_api_key_c", "alpaca_api_secret_c", "_C"),
+        "primary":    ("alpaca_api_key",   "alpaca_api_secret",   ""),
+        "secondary":  ("alpaca_api_key_b", "alpaca_api_secret_b", "_B"),
+        "tertiary":   ("alpaca_api_key_c", "alpaca_api_secret_c", "_C"),
+        "quaternary": ("alpaca_api_key_d", "alpaca_api_secret_d", "_D"),
+        "quinary":    ("alpaca_api_key_e", "alpaca_api_secret_e", "_E"),
+        "senary":     ("alpaca_api_key_f", "alpaca_api_secret_f", "_F"),
+        "septenary":  ("alpaca_api_key_g", "alpaca_api_secret_g", "_G"),
+        "octonary":   ("alpaca_api_key_h", "alpaca_api_secret_h", "_H"),
+        "nonary":     ("alpaca_api_key_i", "alpaca_api_secret_i", "_I"),
     }
 
     def __init__(self, client=None, *, account: str = "primary"):

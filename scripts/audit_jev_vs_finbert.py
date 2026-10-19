@@ -29,8 +29,11 @@ import glob
 import json
 import sys
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+_ET = ZoneInfo("America/New_York")
 
 # Headlines occasionally carry zero-width spaces and other non-latin1
 # codepoints that choke Windows' default cp1252 stdout. Re-wrap so
@@ -45,11 +48,35 @@ def _load_session(arm: str, date: str) -> list[dict]:
     """All session.jsonl rows across every session dir this arm had
     today (concatenated + sorted by ts). Multiple launches per day
     still count as one arm's story.
+
+    `date` is an ET trading-day (YYYY-MM-DD). Session dir names are
+    UTC timestamps, so an arm spawned 20:00 ET lives under tomorrow's
+    UTC date; a UTC-prefix glob drops it.
+
+    Filter in two layers. First, drop any session.jsonl whose mtime
+    is strictly earlier than target_et - it can't contain any rows
+    from target_et (fs mtime only moves forward on append). Then
+    filter *rows* by their own ts converted to ET - this is the one
+    that stays honest when the arm is still running: a session that
+    started on target_et and is still being appended to today has
+    mtime = now, so the old equality check dropped it on same-day
+    backfills. Row-level filter means a daily-EOD run on Monday for
+    Friday still finds Friday's events in the still-live session.
     """
+    try:
+        target_et = datetime.strptime(date, "%Y-%m-%d").date()
+    except ValueError:
+        return []
     rows: list[dict] = []
-    for d in sorted(glob.glob(f"out/sessions/{date}T*_{arm}/")):
+    for d in sorted(glob.glob(f"out/sessions/*_{arm}/")):
         p = Path(d) / "session.jsonl"
         if not p.exists():
+            continue
+        try:
+            mtime_et = datetime.fromtimestamp(p.stat().st_mtime, _ET).date()
+        except OSError:
+            continue
+        if mtime_et < target_et:
             continue
         with p.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -57,9 +84,23 @@ def _load_session(arm: str, date: str) -> list[dict]:
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                ts = row.get("ts")
+                if not ts:
+                    continue
+                try:
+                    row_et = (
+                        datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        .astimezone(_ET)
+                        .date()
+                    )
+                except (ValueError, AttributeError):
+                    continue
+                if row_et != target_et:
+                    continue
+                rows.append(row)
     rows.sort(key=lambda r: r.get("ts", ""))
     return rows
 
@@ -243,8 +284,8 @@ def _print_report(reports: list[dict], costs: list[dict], agreement: dict) -> No
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date",
-                    default=datetime.now(UTC).strftime("%Y-%m-%d"),
-                    help="YYYY-MM-DD (UTC); default today")
+                    default=datetime.now(_ET).strftime("%Y-%m-%d"),
+                    help="YYYY-MM-DD (ET trading day); default today")
     ap.add_argument("--json", action="store_true",
                     help="emit JSON instead of the text report")
     args = ap.parse_args()
