@@ -329,6 +329,15 @@ _register(
     "risk.",
 )
 _register(
+    "AGENTIC_ENSEMBLE_DAILY_CAP_USD", 10.0, "float",
+    "Hard per-UTC-day spend cap for arm E's two-model ensemble path. "
+    "Normal spend sits ~$5-7/day at 60-80 regens; the cap at $10 is "
+    "the runaway-loop stop, not a budget. On cap: the ensemble path "
+    "falls back to a single-model structured_complete so the arm "
+    "still produces an allocation, and knob_fired "
+    "name=ensemble_daily_cap is logged. Set to 0 to disable.",
+)
+_register(
     "AGENTIC_PEAD_ENABLED", False, "bool_01",
     "features-v1 arm F. When '1', the signal snapshot gets a PEAD "
     "(post-earnings-announcement-drift) column: for each held / "

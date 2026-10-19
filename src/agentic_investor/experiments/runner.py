@@ -11,6 +11,7 @@ the rest of the run.
 from __future__ import annotations
 
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -77,6 +78,13 @@ class _ProcSpec:
 _DEFAULT_MAX_RESTARTS = 5
 _SUPERVISOR_POLL_SEC = 2
 _SHUTDOWN_DRAIN_SEC = 10
+# Random jitter applied before each respawn so a correlated-crash
+# event (e.g. all 9 arms tripping the mem watchdog within the same
+# poll tick on a prompt-shape change) desynchronizes instead of
+# thundering back up simultaneously. 0-5s is enough to spread the
+# LLM warmup / ml-service connect burst without being user-visible
+# as "down". Pass 0 in tests to keep them fast.
+_RESPAWN_JITTER_MAX_SEC = 5.0
 
 
 def _arm_env(
@@ -253,6 +261,12 @@ def _supervise(
                 del procs[name]
                 continue
             spec.restarts += 1
+            # Desync concurrent respawns across arms. A single-arm
+            # restart sees ~0.5s avg delay; a 9-arm correlated crash
+            # spreads across ~5s instead of all 9 reconnecting at once.
+            if _RESPAWN_JITTER_MAX_SEC > 0:
+                jitter = random.uniform(0.0, _RESPAWN_JITTER_MAX_SEC)
+                time.sleep(jitter)
             print(
                 f"[{name}] respawning (attempt {spec.restarts}/{max_restarts})"
             )

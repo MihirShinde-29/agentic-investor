@@ -21,6 +21,8 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 
@@ -1140,6 +1142,43 @@ def _pick_median_sample(samples: list[Allocation]) -> Allocation:
 # features-v1 arm E default ensemble pair. Preserves the single-model
 # default for every other arm; only the dedicated flag flips this on.
 _CROSS_MODEL_DEFAULT_PAIR = ("gpt-4o-mini", "anthropic/claude-haiku-4-5")
+_ENSEMBLE_SPEND_DIR = Path(".cache") / "ensemble"
+
+
+def _ensemble_spend_path(now: datetime) -> Path:
+    return _ENSEMBLE_SPEND_DIR / f"arm_e_spend_{now.date().isoformat()}.json"
+
+
+def _load_ensemble_spend(now: datetime) -> float:
+    p = _ensemble_spend_path(now)
+    if not p.exists():
+        return 0.0
+    try:
+        import json as _json
+        return float(_json.loads(p.read_text(encoding="utf-8")).get("usd", 0.0))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+def _save_ensemble_spend(now: datetime, usd: float) -> None:
+    try:
+        import json as _json
+        _ENSEMBLE_SPEND_DIR.mkdir(parents=True, exist_ok=True)
+        _ensemble_spend_path(now).write_text(
+            _json.dumps({"usd": round(usd, 6),
+                         "updated_at": now.isoformat()}),
+            encoding="utf-8",
+        )
+    except OSError as e:
+        logger.debug("ensemble spend ledger write failed: %s", e)
+
+
+def _ensemble_cap_reached(now: datetime) -> bool:
+    from agentic_investor.flags import flags
+    cap = flags.ENSEMBLE_DAILY_CAP_USD
+    if cap <= 0:
+        return False
+    return _load_ensemble_spend(now) >= cap
 
 # Weight-spread (pp) above which a ticker is attenuated. Below this
 # spread the blended weight is just the mean; above, the mean is
@@ -1288,6 +1327,21 @@ def _ensemble_allocate(
     if cross_model_arm_e and not models:
         models = list(_CROSS_MODEL_DEFAULT_PAIR)
 
+    # Safety stop: if arm E has blown through today's cap (default $10)
+    # fall back to a single-model call. The arm still produces an
+    # allocation; it just loses the cross-model blend until midnight UTC.
+    if cross_model_arm_e and _ensemble_cap_reached(datetime.now(UTC)):
+        logger.info(
+            "knob_fired name=ensemble_daily_cap arm=E spend=%.4f cap=%.2f",
+            _load_ensemble_spend(datetime.now(UTC)),
+            flags.ENSEMBLE_DAILY_CAP_USD,
+        )
+        return structured_complete(Allocation, messages), {
+            "kind": "cross_model_arm_e_capped",
+            "n_ok": 1,
+            "models": models,
+        }
+
     if not models and n < 2:
         return structured_complete(Allocation, messages), None
 
@@ -1300,7 +1354,15 @@ def _ensemble_allocate(
             # latency stays near max(t_openai, t_anthropic) instead of
             # sum. ThreadPoolExecutor is enough - structured_complete
             # is I/O-bound, not CPU-bound.
+            #
+            # Delta the per-process cost tracker across the fan-out
+            # to update today's arm-E spend ledger. The llm/client
+            # usage callback already records every call's billed
+            # cost; we subtract snapshots so we only charge our own
+            # ensemble fan-out, not whatever else fired this tick.
             from concurrent.futures import ThreadPoolExecutor, as_completed
+            from agentic_investor.llm.client import get_call_stats
+            _pre_cost = get_call_stats().estimated_cost_usd
             with ThreadPoolExecutor(max_workers=len(models)) as ex:
                 futures = {
                     ex.submit(structured_complete,
@@ -1316,6 +1378,11 @@ def _ensemble_allocate(
                             "arm-E ensemble sample failed for model=%s: %s",
                             m, e,
                         )
+            _post_cost = get_call_stats().estimated_cost_usd
+            _delta = max(0.0, _post_cost - _pre_cost)
+            if _delta > 0:
+                _now = datetime.now(UTC)
+                _save_ensemble_spend(_now, _load_ensemble_spend(_now) + _delta)
         else:
             for m in models:
                 try:

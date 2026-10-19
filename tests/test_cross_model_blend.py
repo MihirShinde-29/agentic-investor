@@ -180,6 +180,43 @@ def test_ensemble_arm_e_fans_out_in_parallel(monkeypatch):
     assert w["NVDA"] == pytest.approx(25.0, abs=0.5)
 
 
+def test_ensemble_falls_back_to_single_call_when_cap_reached(
+    monkeypatch, tmp_path,
+):
+    """When arm E has already blown through today's spend cap, the
+    allocate path returns a single-model call rather than firing the
+    parallel two-model fan-out."""
+    monkeypatch.setenv("AGENTIC_CROSS_MODEL_ENSEMBLE_ENABLED", "1")
+    monkeypatch.setenv("AGENTIC_ENSEMBLE_MODELS", "")
+    monkeypatch.setenv("AGENTIC_SELF_CONSISTENCY_N", "0")
+    monkeypatch.setenv("AGENTIC_ENSEMBLE_DAILY_CAP_USD", "5.00")
+
+    import agentic_investor.orchestrator.graph as graph_mod
+    # Point the ledger at a tmpdir and pre-seed it past the cap.
+    monkeypatch.setattr(graph_mod, "_ENSEMBLE_SPEND_DIR", tmp_path / "ens")
+    graph_mod._save_ensemble_spend(
+        __import__("datetime").datetime.now(__import__("datetime").UTC),
+        9.99,
+    )
+
+    calls = {"n": 0}
+
+    def _fake_complete(_rm, _messages, *, model=None, **_kw):
+        calls["n"] += 1
+        return _alloc({"NVDA": 25.0}, 75.0)
+
+    monkeypatch.setattr(
+        "agentic_investor.orchestrator.graph.structured_complete",
+        _fake_complete,
+    )
+
+    _, meta = _ensemble_allocate(state={}, messages=[])  # type: ignore[arg-type]
+    # Exactly ONE call fired, not two - fan-out was skipped.
+    assert calls["n"] == 1
+    assert meta is not None
+    assert meta["kind"] == "cross_model_arm_e_capped"
+
+
 def test_ensemble_arm_e_degrades_on_one_failure(monkeypatch):
     """One model raises -> blend path falls back to the surviving
     sample unchanged (schema stays stable)."""
