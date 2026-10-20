@@ -1,6 +1,7 @@
 import { cn } from "@/lib/utils";
 import type { DashboardView, ExperimentMeta } from "@/lib/api";
 import { navigateArmView } from "@/lib/api";
+import { armLabel } from "@/lib/armLabels";
 
 export function ArmPicker({
   meta,
@@ -30,7 +31,7 @@ export function ArmPicker({
               ? "bg-primary/20 text-primary ring-1 ring-primary/40"
               : "text-muted-foreground hover:bg-muted",
           )}
-          title={`arm ${a.id} (${a.account})`}
+          title={`arm ${a.id} — ${armLabel(a.id).label} (${a.account})`}
         >
           {a.id}
         </button>

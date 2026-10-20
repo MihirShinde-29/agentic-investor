@@ -6,6 +6,7 @@ import { useLatestRecId, useSessionStartedAt } from "@/hooks/useLatestRecId";
 import { useReplayEvents } from "@/hooks/useReplayEvents";
 import { cn } from "@/lib/utils";
 import { HeaderStrip } from "@/components/HeaderStrip";
+import { ExperimentHeaderStrip } from "@/components/ExperimentHeaderStrip";
 import { PortfolioChart } from "@/components/PortfolioChart";
 import { PositionsTable } from "@/components/PositionsTable";
 import { TickerGrid } from "@/components/TickerGrid";
@@ -139,6 +140,10 @@ function App() {
         {view === "single" ? (
           <div className="mx-auto max-w-[1600px] px-6 pb-3">
             <HeaderStrip events={events} />
+          </div>
+        ) : view === "compare" ? (
+          <div className="mx-auto max-w-[1600px] px-6 pb-3">
+            <ExperimentHeaderStrip />
           </div>
         ) : null}
       </header>

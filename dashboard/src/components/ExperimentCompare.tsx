@@ -25,14 +25,28 @@ import { cn } from "@/lib/utils";
 import { decodeHtmlEntities } from "@/lib/htmlEntities";
 import { TIMEFRAMES, type Timeframe } from "@/lib/timeframe";
 import {
-  DivergenceTile,
+  ArmEquitySparklines,
+  ArmLegendStrip,
   GateLatencyChart,
+  GateWaterfallTile,
+  LLMCostTile,
   MemoryStrip,
-  SignificanceTile,
+  NewsFeedTile,
+  OrderFlowTimeline,
+  OverlapHeatmapTile,
+  PositionGridTile,
   WhipsawTable,
 } from "@/components/ExperimentPanels";
 
-const ARM_COLORS = ["#60a5fa", "#f472b6", "#a78bfa", "#fbbf24", "#34d399"];
+// Positional palette for arms in display order (A, B, C, ...). The
+// 9-arm features-v1 run needs 9 distinct colors; the previous 5-entry
+// array wrapped and gave arms A/F, B/G, C/H, D/I the same color. Keep
+// in sync with ARM_COLOR_BY_ID in ExperimentPanels.tsx.
+const ARM_COLORS = [
+  "#34d399", "#fbbf24", "#a78bfa",
+  "#f87171", "#38bdf8", "#fb923c",
+  "#22d3ee", "#ec4899", "#a3e635",
+];
 
 function fmtUsd(n: number | undefined): string {
   if (n === undefined || Number.isNaN(n)) return "-";
@@ -422,6 +436,7 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
 
   return (
     <div className="space-y-4">
+      <ArmLegendStrip />
       <PerArmSummaryCard summary={summary} spyPct={(() => {
         const pts = benchResp?.points ?? [];
         return pts.length > 0 ? pts[pts.length - 1].pct : null;
@@ -578,16 +593,29 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <DivergenceTile />
-        <WhipsawTable />
+      {/* Overview tiles (ArmsTrading / SpendCaps / JevCache / SignalCache)
+          live in ExperimentHeaderStrip, not here. */}
+
+      {/* Fleet-shape row: sparklines + overlap + LLM cost side-by-side. */}
+      <div className="grid gap-4 lg:grid-cols-[1fr_auto_1fr]">
+        <ArmEquitySparklines />
+        <OverlapHeatmapTile />
+        <LLMCostTile />
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <SignificanceTile />
+      <PositionGridTile />
+
+      {/* Pipeline row: where news dies / when orders fire / memory. */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        <GateWaterfallTile />
+        <OrderFlowTimeline />
         <MemoryStrip />
       </div>
 
+      <NewsFeedTile />
+
+      {/* Diagnostics. */}
+      <WhipsawTable />
       <GateLatencyChart />
 
       <Card>

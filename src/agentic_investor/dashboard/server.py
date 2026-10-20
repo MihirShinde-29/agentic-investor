@@ -1120,7 +1120,9 @@ def create_app(
                     _sp.Popen(
                         [py,
                          str(repo_root / "scripts" / "gate_divergences.py"),
-                         "--with-forward-pnl"],
+                         "--with-forward-pnl",
+                         # Jev baseline (B) vs Jev + regime (G).
+                         "--pair", "B,G"],
                         stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
                         cwd=str(repo_root),
                     )
@@ -1174,6 +1176,379 @@ def create_app(
             "net_forward_pnl_30min_usd": net30,
             "rows": rows[:limit],
         }
+
+    @app.get("/api/experiment/jev-cache")
+    def experiment_jev_cache() -> dict:
+        """Aggregate Jev shared disk-cache metrics for today.
+
+        Reads `jev_cache_hit` and `jev_cache_store` log lines emitted
+        by `agentic_investor.llm.jev_client` (shipped 2026-10-20).
+        Returns totals + hit rate so the UI can show if the cross-arm
+        cache is actually saving work.
+        """
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        hits = 0
+        stores = 0
+        per_arm: dict[str, dict[str, int]] = {}
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line:
+                            continue
+                        if "jev_cache_hit" in line:
+                            kind = "hit"
+                        elif "jev_cache_store" in line:
+                            kind = "store"
+                        else:
+                            continue
+                        # Line prefix is "[X] 2026-10-19 10:14:23,730 ..."
+                        if len(line) >= 3 and line[0] == "[" and line[2] == "]":
+                            arm = line[1]
+                        else:
+                            arm = "?"
+                        row = per_arm.setdefault(arm, {"hits": 0, "stores": 0})
+                        if kind == "hit":
+                            hits += 1
+                            row["hits"] += 1
+                        else:
+                            stores += 1
+                            row["stores"] += 1
+            except OSError:
+                pass
+        total = hits + stores
+        hit_rate = (hits / total * 100.0) if total else 0.0
+        return {
+            "date": day,
+            "hits": hits,
+            "stores": stores,
+            "total": total,
+            "hit_rate_pct": round(hit_rate, 1),
+            "per_arm": per_arm,
+        }
+
+    @app.get("/api/experiment/positions")
+    def experiment_positions() -> dict:
+        """Current positions per arm. Fans out across all 9 Alpaca paper
+        accounts (one AlpacaPaperBroker per arm.alpaca_account slot) so
+        the UI makes one HTTP request instead of nine."""
+        exp = getattr(app.state, "experiment", None)
+        if exp is None or getattr(exp, "arms", None) is None:
+            return {"arms": []}
+        from agentic_investor.tools.paper_broker import AlpacaPaperBroker
+
+        out: list[dict] = []
+        for arm in exp.arms:
+            arm_id = arm.arm_id
+            positions: list[dict] = []
+            try:
+                b = AlpacaPaperBroker(account=arm.alpaca_account)
+                acct = b.get_account()
+                equity = float(getattr(acct, "equity", 0.0) or 0.0)
+                for p in b.get_positions():
+                    mv = float(getattr(p, "market_value", 0.0) or 0.0)
+                    weight_pct = (mv / equity * 100.0) if equity > 0 else 0.0
+                    positions.append({
+                        "ticker": p.ticker,
+                        "weight_pct": round(weight_pct, 2),
+                        "dollars": round(mv, 2),
+                    })
+            except Exception:  # noqa: BLE001
+                # Keep the arm row even if its broker call failed, so
+                # the UI shows "0 positions" rather than dropping the row.
+                pass
+            out.append({"arm_id": arm_id, "positions": positions})
+        return {"arms": out}
+
+    @app.get("/api/experiment/llm-cost")
+    def experiment_llm_cost() -> dict:
+        """Per-arm cost rollup from `tick_cost` events today.
+
+        Each tick_cost line has prompt_tokens, completion_tokens,
+        cached_tokens, and cost_usd. Summed per arm here so the UI
+        can show which arms are most expensive (expect E > others
+        because of the cross-model fan-out)."""
+        import re as _re
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        per_arm: dict[str, dict[str, float]] = {}
+        rx = _re.compile(
+            r"\[([A-I])\].*\[tick_cost\].*"
+            r"llm_calls=(\d+).*"
+            r"prompt_tokens=(\d+).*"
+            r"cached_tokens=(\d+).*"
+            r"completion_tokens=(\d+).*"
+            r"cost_usd=\$?([0-9.]+)"
+        )
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line or "tick_cost" not in line:
+                            continue
+                        m = rx.search(line)
+                        if not m:
+                            continue
+                        arm, calls, prompt, cached, comp, cost = m.groups()
+                        row = per_arm.setdefault(arm, {
+                            "calls": 0, "prompt_tokens": 0,
+                            "completion_tokens": 0, "cached_tokens": 0,
+                            "cost_usd": 0.0,
+                        })
+                        row["calls"] += int(calls)
+                        row["prompt_tokens"] += int(prompt)
+                        row["completion_tokens"] += int(comp)
+                        row["cached_tokens"] += int(cached)
+                        row["cost_usd"] += float(cost)
+            except OSError:
+                pass
+        return {"date": day, "per_arm": per_arm}
+
+    @app.get("/api/experiment/regen-rate")
+    def experiment_regen_rate() -> dict:
+        """Regen attempts per arm, bucketed into 10-min windows today.
+        Lets the UI render a sparkline of pace per arm."""
+        import re as _re
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        bucket_sec = 600
+        # per_arm[arm][bucket_hhmm_label] = count
+        per_arm: dict[str, dict[str, int]] = {}
+        rx = _re.compile(
+            r"\[([A-I])\] (\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2}):\d{2},\d+ "
+            r"INFO session: \[regen_start\]"
+        )
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line or "regen_start" not in line:
+                            continue
+                        m = rx.search(line)
+                        if not m:
+                            continue
+                        arm, _d, hh, mm = m.groups()
+                        bucket_m = (int(mm) // 10) * 10
+                        label = f"{hh}:{bucket_m:02d}"
+                        row = per_arm.setdefault(arm, {})
+                        row[label] = row.get(label, 0) + 1
+            except OSError:
+                pass
+        # Flatten so UI gets a sorted series per arm.
+        series = {
+            arm: sorted(buckets.items())
+            for arm, buckets in per_arm.items()
+        }
+        return {"date": day, "bucket_sec": bucket_sec, "per_arm": series}
+
+    @app.get("/api/experiment/order-attribution")
+    def experiment_order_attribution(limit: int = 50) -> dict:
+        """Last N orders today with the news headline(s) that triggered
+        them. order_submitted events carry triggering_news_ids; we join
+        against the most recent news_received lines by news_id."""
+        import re as _re
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        news_by_id: dict[str, dict] = {}
+        orders: list[dict] = []
+        news_rx = _re.compile(
+            r"\[news_received\] news_id=(\S+) ticker=(\S+) headline=(.+?)(?:\s+from=|$)"
+        )
+        order_rx = _re.compile(
+            r"\[([A-I])\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),\d+ "
+            r"INFO session: \[order_submitted\] "
+            r"(?:[^=]+=\S+ )*?ticker=(\S+)"
+            r"(?:.*?triggering_news_ids=\[([^\]]*)\])?"
+        )
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line:
+                            continue
+                        nm = news_rx.search(line)
+                        if nm:
+                            nid, tkr, head = nm.groups()
+                            news_by_id[nid] = {
+                                "ticker": tkr, "headline": head.strip()[:200],
+                            }
+                            continue
+                        om = order_rx.search(line)
+                        if om:
+                            arm, _d, hhmmss, tkr, nids_blob = om.groups()
+                            nids: list[str] = []
+                            if nids_blob:
+                                # strip quotes and whitespace
+                                nids = [x.strip().strip("'\"")
+                                        for x in nids_blob.split(",")
+                                        if x.strip()]
+                            orders.append({
+                                "ts": hhmmss, "arm": arm, "ticker": tkr,
+                                "news_ids": nids,
+                                "headlines": [
+                                    news_by_id[nid]["headline"]
+                                    for nid in nids if nid in news_by_id
+                                ],
+                            })
+            except OSError:
+                pass
+        orders.sort(key=lambda r: r["ts"], reverse=True)
+        return {"date": day, "orders": orders[:limit]}
+
+    @app.get("/api/experiment/first-trade")
+    def experiment_first_trade() -> dict:
+        """First order_submitted timestamp per arm today. Launch-day
+        leaderboard: who got to market fastest, who's still stuck."""
+        import re as _re
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        rx = _re.compile(
+            r"\[([A-I])\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),\d+ "
+            r"INFO session: \[order_submitted\]"
+        )
+        first: dict[str, str] = {}
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line or "order_submitted" not in line:
+                            continue
+                        m = rx.search(line)
+                        if not m:
+                            continue
+                        arm, _d, hhmmss = m.groups()
+                        if arm not in first:
+                            first[arm] = hhmmss
+            except OSError:
+                pass
+        return {"date": day, "first_trade_ts": first}
+
+    @app.get("/api/experiment/gate-waterfall")
+    def experiment_gate_waterfall() -> dict:
+        """Per-arm counts of batches rejected at each pipeline gate
+        today. Lets the UI explain WHY an arm is quiet - which specific
+        gate is stopping its news from becoming trades."""
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        gate_keys = ("materiality", "drift", "pre_check", "trade_plan",
+                     "order_submitted")
+        per_arm: dict[str, dict[str, int]] = {}
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line:
+                            continue
+                        if len(line) < 3 or line[0] != "[" or line[2] != "]":
+                            continue
+                        arm = line[1]
+                        if arm not in "ABCDEFGHI":
+                            continue
+                        row = per_arm.setdefault(
+                            arm, {k: 0 for k in gate_keys},
+                        )
+                        if "[materiality_skip]" in line:
+                            row["materiality"] += 1
+                        elif "[opinion_drift_skip]" in line:
+                            row["drift"] += 1
+                        elif "[pre_check_skip]" in line:
+                            row["pre_check"] += 1
+                        elif "[trade_plan]" in line:
+                            row["trade_plan"] += 1
+                        elif "[order_submitted]" in line:
+                            row["order_submitted"] += 1
+            except OSError:
+                pass
+        return {
+            "date": day,
+            "gates": list(gate_keys),
+            "per_arm": per_arm,
+        }
+
+    @app.get("/api/experiment/news-feed")
+    def experiment_news_feed(limit: int = 20) -> dict:
+        """Last N news events with per-arm materiality decisions. The
+        UI uses this to answer 'why did arm X trade and arm Y skip the
+        same headline?'"""
+        import re as _re
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        # Each entry: {ts, ticker, headline, decisions: {A: 'skip'|'pass'|None}}
+        feed: list[dict] = []
+        headline_rx = _re.compile(
+            r"\[([A-I])\] (\d{4}-\d{2}-\d{2}) "
+            r"(\d{2}:\d{2}:\d{2}),\d+ INFO session: "
+            r"\[news_received\] ticker=(\S+) headline=(.+)$"
+        )
+        decision_rx = _re.compile(
+            r"\[([A-I])\] (\d{4}-\d{2}-\d{2}) "
+            r"(\d{2}:\d{2}:\d{2}),\d+ INFO session: "
+            r"\[(materiality_skip|materiality_bypass_promoted)\]"
+        )
+        seen: dict[str, dict] = {}
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line:
+                            continue
+                        m = headline_rx.search(line)
+                        if m:
+                            arm, _d, hhmmss, ticker, head = m.groups()
+                            # Key by headline so N arms sharing the same
+                            # news fan-out collapse into one row.
+                            key = head.strip()[:200]
+                            row = seen.get(key)
+                            if not row:
+                                row = {
+                                    "ts": hhmmss,
+                                    "ticker": ticker,
+                                    "headline": key,
+                                    "decisions": {a: None
+                                                  for a in "ABCDEFGHI"},
+                                }
+                                seen[key] = row
+                                feed.append(row)
+                            continue
+                        dm = decision_rx.search(line)
+                        if dm:
+                            # Decision log lines lack the headline; record
+                            # the latest decision on the most recent news
+                            # row that still has None for this arm.
+                            arm, _d, _hh, event = dm.groups()
+                            kind = ("pass"
+                                    if event == "materiality_bypass_promoted"
+                                    else "skip")
+                            for row in feed[-5:]:
+                                if row["decisions"][arm] is None:
+                                    row["decisions"][arm] = kind
+                                    break
+            except OSError:
+                pass
+        feed.sort(key=lambda r: r["ts"], reverse=True)
+        return {"date": day, "rows": feed[:limit]}
 
     @app.get("/api/experiment/memory")
     def experiment_memory() -> dict:
