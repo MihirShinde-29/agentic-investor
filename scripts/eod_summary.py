@@ -114,6 +114,20 @@ def _resolve_arm_env(experiment: str | None) -> dict[str, tuple[str, str]]:
     return out or dict(_LEGACY_ARM_ENV)
 
 
+def _divergence_pairs_for(experiment: str | None,
+                          arms: list[str]) -> list[tuple[str, str]]:
+    """Pairs for Section 3. features-v1 rotates B against every other
+    Jev-gated arm; other experiments return a single pair."""
+    if not experiment:
+        return [("B", "C")]
+    if experiment == "features-v1" and "B" in arms:
+        return [("B", a) for a in arms if a not in ("A", "B")]
+    present = [a for a in arms if a != "A"]
+    if len(present) >= 2:
+        return [(present[0], present[1])]
+    return [("B", "C")]
+
+
 def _snapshot_arms(arm_env: dict[str, tuple[str, str]]) -> list[dict]:
     """Alpaca equity + positions snapshot for every configured arm."""
     try:
@@ -497,21 +511,29 @@ def main() -> int:
     print(f"[eod] snapshot: {len(snaps)} arm(s) reachable")
 
     print("[eod] close_postmortem...")
-    pm_rc, pm_out = _run(
-        [sys.executable, "scripts/close_postmortem.py"],
-        "close_postmortem",
-    )
+    pm_cmd = [sys.executable, "scripts/close_postmortem.py",
+              "--date", day]
+    if args.experiment:
+        pm_cmd += ["--experiment", args.experiment]
+    pm_rc, pm_out = _run(pm_cmd, "close_postmortem")
     print(f"[eod] close_postmortem rc={pm_rc}")
 
     print("[eod] gate_divergences --with-forward-pnl...")
-    gd_cmd = [sys.executable, "scripts/gate_divergences.py",
-              "--date", day, "--with-forward-pnl"]
-    if args.experiment:
-        # Pass the experiment through so gate_divergences can resolve
-        # the two arms to pair (default B/C for the legacy mode).
-        gd_cmd += ["--experiment", args.experiment]
-    gd_rc, gd_out = _run(gd_cmd, "gate_divergences")
-    print(f"[eod] gate_divergences rc={gd_rc}")
+    pairs = _divergence_pairs_for(args.experiment, sorted(arm_env))
+    gd_blocks: list[str] = []
+    gd_last_rc = 0
+    for pair in pairs:
+        gd_cmd = [sys.executable, "scripts/gate_divergences.py",
+                  "--date", day, "--with-forward-pnl",
+                  "--pair", f"{pair[0]},{pair[1]}"]
+        if args.experiment:
+            gd_cmd += ["--experiment", args.experiment]
+        rc, out = _run(gd_cmd, f"gate_divergences {pair[0]}vs{pair[1]}")
+        gd_blocks.append(out.strip())
+        gd_last_rc = rc
+    gd_out = "\n\n".join(b for b in gd_blocks if b)
+    gd_rc = gd_last_rc
+    print(f"[eod] gate_divergences rc={gd_rc} ({len(pairs)} pair(s))")
 
     print(f"[eod] ab_significance --since {args.since}...")
     sig_rc, sig_out = _run(

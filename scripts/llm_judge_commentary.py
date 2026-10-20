@@ -253,11 +253,25 @@ def _collect_drift_skips(events: list[dict],
 
 
 def _summarize_fills(events: list[dict]) -> dict:
+    """Bucket fills, or submitted orders when the fill stream is empty.
+
+    The paper broker emits `order_filled` on reconcile now, but
+    session logs from before that fix only have `order_submitted`.
+    Fall back to submitted-non-cancelled so back-runs still produce
+    useful fill counts.
+    """
     buckets: dict[str, dict] = defaultdict(
         lambda: {"n_fills": 0, "shares_bought": 0.0, "shares_sold": 0.0},
     )
+    has_true_fills = any(
+        r.get("event") in ("order_filled", "fill") for r in events
+    )
+    accept = ("order_filled", "fill") if has_true_fills else ("order_submitted",)
     for row in events:
-        if row.get("event") not in ("order_filled", "fill"):
+        if row.get("event") not in accept:
+            continue
+        status = str(row.get("status") or "").lower()
+        if status in ("cancelled", "canceled", "rejected", "expired"):
             continue
         tkr = str(row.get("ticker") or "").upper()
         if not tkr:

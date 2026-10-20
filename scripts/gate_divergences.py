@@ -329,10 +329,9 @@ def _resolve_pair(experiment: str | None,
     """Resolve the two arm-ids this run compares.
 
     Explicit `--pair X,Y` always wins. With `--experiment NAME` and no
-    pair, picks the first two arms from the manifest in listed order -
-    for features-v1 that's A,B; the user usually wants B,C or B,G so
-    the explicit form is the healthier default. Falls back to legacy
-    (B, C) in all other cases.
+    pair, pick the first two gated arms; skips arms with no gate (A on
+    features-v1 is finBERT-only and emits no gate events). Falls back
+    to legacy (B, C) otherwise.
     """
     if pair_arg:
         parts = [p.strip() for p in pair_arg.split(",") if p.strip()]
@@ -345,12 +344,27 @@ def _resolve_pair(experiment: str | None,
         try:
             from agentic_investor.experiments.manifest import load_experiment
             exp = load_experiment(experiment)
+            gated = [a.arm_id for a in exp.arms if _has_materiality_gate(a)]
+            if len(gated) >= 2:
+                return gated[0], gated[1]
             arm_ids = [a.arm_id for a in exp.arms]
             if len(arm_ids) >= 2:
                 return arm_ids[0], arm_ids[1]
         except Exception:  # noqa: BLE001
             pass
     return ("B", "C")
+
+
+def _has_materiality_gate(arm) -> bool:
+    """True if the arm runs Jev or Laya materiality (emits gate events).
+
+    `arm.env` dict carries the flag strings. Default (unset) is on, so
+    only treat an explicit "0" as disabled, matching flags.py.
+    """
+    env = getattr(arm, "env", {}) or {}
+    jev = env.get("AGENTIC_JEV_MATERIALITY_ENABLED", "1")
+    laya = env.get("AGENTIC_LAYA_MATERIALITY_ENABLED", "0")
+    return jev != "0" or laya != "0"
 
 
 def main() -> int:

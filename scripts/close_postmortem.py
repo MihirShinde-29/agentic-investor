@@ -139,6 +139,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date",
                     default=datetime.now(UTC).strftime("%Y-%m-%d"))
+    ap.add_argument("--experiment", default="features-v1",
+                    help="experiment folder/manifest for day_pnl_report")
     args = ap.parse_args()
 
     py = sys.executable
@@ -146,7 +148,8 @@ def main() -> int:
     sections.append(f"# close-time postmortem - {args.date}\n")
     sections.append("## 1. per-arm day P&L\n")
     sections.append(_run_sub([py, "scripts/day_pnl_report.py",
-                              "--date", args.date]))
+                              "--date", args.date,
+                              "--experiment", args.experiment]))
     sections.append("\n## 2. jev-vs-finbert cross-arm audit\n")
     sections.append(_run_sub([py, "scripts/audit_jev_vs_finbert.py",
                               "--date", args.date]))

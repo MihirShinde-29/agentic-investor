@@ -266,18 +266,38 @@ def _print_report(rep: dict) -> None:
               f"cash=${m['net_cash_flow']:+,.0f})")
 
 
+def _resolve_arms(experiment: str, arms_arg: str | None) -> list[str]:
+    """Pick the arm list for a day_pnl_report run.
+
+    Explicit --arms wins. Otherwise try the experiment manifest and
+    fall back to ABC when the manifest import misses (keeps the old
+    behaviour for the reasoning-quality era).
+    """
+    if arms_arg:
+        return [p.strip() for p in arms_arg.split(",") if p.strip()]
+    try:
+        from agentic_investor.experiments.manifest import load_experiment
+        return [a.arm_id for a in load_experiment(experiment).arms]
+    except Exception:  # noqa: BLE001
+        return list("ABC")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=datetime.now(UTC).strftime("%Y-%m-%d"),
                     help="YYYY-MM-DD (UTC); default today")
-    ap.add_argument("--experiment", default="reasoning-quality",
+    ap.add_argument("--experiment", default="features-v1",
                     help="experiment folder under out/experiments/")
+    ap.add_argument("--arms", default=None,
+                    help="comma-separated arm ids; default: resolve from "
+                         "the experiment manifest, falling back to ABC")
     ap.add_argument("--json", action="store_true",
                     help="emit JSON instead of the text report")
     args = ap.parse_args()
 
+    arms = _resolve_arms(args.experiment, args.arms)
     reports = []
-    for arm in "ABC":
+    for arm in arms:
         rep = _report_arm(arm, args.experiment, args.date)
         if rep:
             reports.append(rep)
