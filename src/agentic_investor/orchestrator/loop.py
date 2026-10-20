@@ -270,7 +270,13 @@ class LoopConfig:
     # noise. Ensemble arms (B/C) get an additional bypass via the
     # ensemble_agreement >= 0.7 trust check in _filter_should_skip;
     # baseline A benefits from the wider ceiling here.
-    max_avg_drift_pct: float = 8.0
+    #
+    # Oct 20 2026: bumped 8 -> 15 after arm A hit 30 drift-skips in 2h
+    # of market open (avg drift 15-22pp per regen, all above the 8pp
+    # bar). The M14 model's natural rebalance magnitude moved up over
+    # the fall; the ceiling needed to follow. Arm B hit the same wall
+    # (26 skips in the same window) with slightly tighter proposals.
+    max_avg_drift_pct: float = 15.0
     max_single_delta_pct: float = 15.0
 
     # 0w: cap on beneficiary tickers promoted from news bodies per regen.

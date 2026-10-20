@@ -45,13 +45,75 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # Cross-arm disk cache for materiality decisions. Each arm runs in
-# its own subprocess, so the filesystem is the only free IPC. Key
-# includes the portfolio tickers because the gate prompt is
-# portfolio-aware; TTL is short so a batch that was non-material
-# at 09:35 can flip material at 09:45 if the ticker moves.
+# its own subprocess, so the filesystem is the only free IPC. Two
+# tiers:
+#
+# 1. Per-headline "market-moving" tier (sub-dir "mm/"). Portfolio-
+#    FREE prompt - "does this headline meaningfully move any public
+#    company's outlook?" - so the key is just the headline text.
+#    All 9 arms share hits here, since the same news bus feeds them
+#    the same headlines. 30-min TTL - a headline's market-moving-
+#    ness is stable on that horizon.
+# 2. Legacy batch-level tier (parent dir). Key includes portfolio
+#    because the stored decision was "material to this portfolio".
+#    5-min TTL. Rarely hits in production (portfolios diverge
+#    across arms) but kept for the "same batch arrives twice" edge
+#    case and so existing tests don't need churn.
 _JEV_CACHE_DIR = Path(".cache") / "jev"
 _JEV_CACHE_TTL_SEC = 300.0
 _JEV_CACHE_VERSION = "v1"
+
+_JEV_MM_CACHE_DIR = _JEV_CACHE_DIR / "mm"
+_JEV_MM_CACHE_TTL_SEC = 1800.0
+_JEV_MM_CACHE_VERSION = "v1"
+
+
+def _jev_mm_cache_key(headline: str) -> str:
+    """Headline-only cache key. The market-moving tier asks a
+    portfolio-free question, so the key must not depend on portfolio."""
+    norm = (headline or "").strip()
+    payload = json.dumps(
+        {"v": _JEV_MM_CACHE_VERSION, "h": norm},
+        separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _jev_mm_cache_read(path: Path) -> tuple[float, float] | None:
+    """Return (prob, elapsed_ms) or None on miss / stale / corrupt."""
+    try:
+        if not path.exists():
+            return None
+        age = _time_module.time() - path.stat().st_mtime
+        if age > _JEV_MM_CACHE_TTL_SEC:
+            return None
+        with path.open(encoding="utf-8") as f:
+            d = json.load(f)
+        return float(d["prob"]), float(d.get("ms", 0.0))
+    except (OSError, ValueError, KeyError) as e:
+        logger.debug("jev mm cache read failed for %s: %s", path.name, e)
+        return None
+
+
+def _jev_mm_cache_write(path: Path, prob: float, ms: float) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(
+            dir=str(path.parent), prefix=path.name + ".", suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"v": _JEV_MM_CACHE_VERSION,
+                           "prob": float(prob), "ms": float(ms)}, f)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        logger.debug("jev mm cache write failed for %s: %s", path.name, e)
 
 
 def _jev_cache_key(
@@ -337,6 +399,67 @@ def _deterministic_materiality(
     return MaterialityResult(material=False, confidence=1.0, from_jev=False)
 
 
+def _jev_noul_market_moving(
+    client: object, headline: str,
+) -> tuple[float, float] | None:
+    """One portfolio-free Jev call. Returns (probability, elapsed_ms)
+    or None on any error. The question is deliberately independent
+    of any arm's holdings so the result can be shared across every
+    arm's cache."""
+    import time as _time
+    try:
+        state = f"headline: {(headline or '').strip()[:400]}"
+        _t0 = _time.perf_counter()
+        resp = client.system_one(
+            state=state,
+            questions={
+                "market_moving": Noul(
+                    instructions=(
+                        "This headline would meaningfully change the "
+                        "risk or return outlook for at least one "
+                        "publicly-traded company - any publicly-traded "
+                        "company, not restricted to any specific "
+                        "portfolio"
+                    ),
+                ),
+            },
+        )
+        elapsed_ms = (_time.perf_counter() - _t0) * 1000.0
+        prob = float(getattr(resp.answers["market_moving"], "noul", 0.5) or 0.0)
+        return prob, elapsed_ms
+    except Exception as e:  # noqa: BLE001
+        logger.debug("jev market-moving noul failed: %s", e)
+        return None
+
+
+def _get_market_moving(
+    client: object, headline: str,
+) -> tuple[float, float] | None:
+    """Read-through cache for the market-moving tier. Emits the same
+    jev_cache_hit / jev_cache_store log lines the dashboard tile reads
+    so hits accrue to its hit-rate counter."""
+    key = _jev_mm_cache_key(headline)
+    path = _JEV_MM_CACHE_DIR / f"{key}.json"
+    cached = _jev_mm_cache_read(path)
+    if cached is not None:
+        prob, ms = cached
+        logger.info(
+            "jev_cache_hit key=%s material=%s confidence=%.2f",
+            key[:12], prob >= 0.5, prob,
+        )
+        return prob, 0.0  # cached: no fresh elapsed-ms contribution
+    r = _jev_noul_market_moving(client, headline)
+    if r is None:
+        return None
+    prob, ms = r
+    _jev_mm_cache_write(path, prob, ms)
+    logger.info(
+        "jev_cache_store key=%s material=%s confidence=%.2f ms_total=%.0f",
+        key[:12], prob >= 0.5, prob, ms,
+    )
+    return prob, ms
+
+
 def _jev_noul_per_headline(
     client: object,
     headline: str,
@@ -425,14 +548,48 @@ def materiality_check(
         up_port = {t.upper() for t in portfolio_tickers}
 
         def _one(h: str) -> tuple[float, bool, float]:
-            r = _jev_noul_per_headline(client, h, portfolio_tickers)
-            if r is not None:
-                return r
-            # Per-headline fallback: ticker-mention only, ms=0 so it
-            # doesn't inflate the timing rollup.
+            # Stage 1: coarse market-moving (portfolio-free, cross-arm
+            # cache). One Jev call per headline on cold miss; free on
+            # warm hit from any other arm's prior lookup.
+            mm = _get_market_moving(client, h)
+            if mm is None:
+                # Stage 1 unavailable (SDK transient / network). Fall
+                # back to the old per-arm path so a flaky mm call
+                # doesn't silently coarsen the gate verdict.
+                r = _jev_noul_per_headline(client, h, portfolio_tickers)
+                if r is not None:
+                    return r
+                u = (h or "").upper()
+                mentioned = any(t in u for t in up_port)
+                return (1.0 if mentioned else 0.0, mentioned, 0.0)
+            mm_prob, mm_ms = mm
+            # Non-market-moving headlines short-circuit here - no need
+            # to reason about per-arm exposure if nobody cares.
+            if mm_prob < 0.5:
+                return (mm_prob, False, mm_ms)
+            # Stage 2: cheap deterministic filter. Market-moving + a
+            # held ticker named -> material at the mm probability, no
+            # extra LLM call.
             u = (h or "").upper()
-            mentioned = any(t in u for t in up_port)
-            return (1.0 if mentioned else 0.0, mentioned, 0.0)
+            if any(t in u for t in up_port):
+                return (mm_prob, True, mm_ms)
+            # Stage 2b: sector-contagion reserve. Market-moving but no
+            # held ticker named explicitly - sector / correlation
+            # effects can still make this material to a given
+            # portfolio. The per-arm Jev call carries the portfolio
+            # into the LLM state so the model can judge contagion
+            # ("CRM slides on Braze acquisition" is material to a
+            # holder of MSFT via software-sector read-through, even
+            # though "MSFT" doesn't appear in the headline). Cost: one
+            # Jev call per headline on this branch, token-only (NO
+            # x_search), so a few cents per batch at most. Caught arm
+            # B's low-trade-count regression after the first refactor
+            # cut this out.
+            r = _jev_noul_per_headline(client, h, portfolio_tickers)
+            if r is None:
+                return (mm_prob, False, mm_ms)
+            p2, mat2, ms2 = r
+            return (p2, mat2, mm_ms + ms2)
 
         if max_workers == 1 or len(headlines) == 1:
             results = [_one(h) for h in headlines]

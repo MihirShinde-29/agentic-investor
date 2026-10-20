@@ -26,6 +26,16 @@ from agentic_investor.llm.jev_client import (
 
 
 @pytest.fixture(autouse=True)
+def _isolated_jev_cache(tmp_path, monkeypatch):
+    """Redirect both Jev disk caches to a per-test tmp dir so one test's
+    cached decision can't short-circuit another's client. Without this
+    the serial-execution and prob-ordering tests silently hit entries
+    from prior runs instead of exercising the real client."""
+    monkeypatch.setattr(jev_client, "_JEV_CACHE_DIR", tmp_path / "jev")
+    monkeypatch.setattr(jev_client, "_JEV_MM_CACHE_DIR", tmp_path / "jev" / "mm")
+
+
+@pytest.fixture(autouse=True)
 def _reset_client(monkeypatch):
     # Existing per-headline tests use call-order-dependent fake clients
     # (self.i += 1). Pin the pool to 1 so their assumptions hold.
@@ -135,9 +145,26 @@ class _FakeAnswer:
         self.probability = probability
 
 
+class _LenientAnswers:
+    """Dict-like whose __getitem__ returns the sole stored answer under
+    any key. The two-stage materiality path asks under "market_moving"
+    first and "material" on fallback; letting tests specify either key
+    (or just one) keeps fakes simple without each one listing both."""
+    def __init__(self, inner: dict):
+        self._inner = inner
+    def __getitem__(self, key):
+        if key in self._inner:
+            return self._inner[key]
+        if self._inner:
+            return next(iter(self._inner.values()))
+        raise KeyError(key)
+    def __contains__(self, key) -> bool:
+        return bool(self._inner)
+
+
 class _FakeResponse:
     def __init__(self, answers: dict):
-        self.answers = answers
+        self.answers = _LenientAnswers(answers)
 
 
 class _FakeClient:
@@ -199,14 +226,19 @@ def test_verdict_jev_exception_falls_back(monkeypatch):
     assert r.label == "WORKING"
 
 
-def test_materiality_uses_jev_per_headline_when_flag_on(monkeypatch):
+def test_materiality_uses_jev_per_headline_when_flag_on(monkeypatch, tmp_path):
     """Per-headline mode: every headline gets its own Jev call. High
-    probability on any single headline -> batch material=True with
-    confidence = the max prob across the batch. Uses a stateful
-    _FakeClient that returns different noul values per call.
+    probability + portfolio ticker named in the headline -> batch
+    material=True with confidence = the max prob across the batch.
+    Headline without any held ticker named stays not-material per
+    arm even at high market-moving prob - sector-contagion gets
+    caught by the per-arm fallback the two-stage path doesn't
+    cover.
     """
     monkeypatch.setenv("AGENTIC_JEV_MATERIALITY_ENABLED", "1")
     monkeypatch.setenv("TYPESAFE_API_KEY", "fake-key")
+    monkeypatch.setattr(jev_client, "_JEV_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(jev_client, "_JEV_MM_CACHE_DIR", tmp_path / "mm")
 
     call_count = {"n": 0}
     probs = [0.85, 0.30]  # first headline material, second not
@@ -220,10 +252,11 @@ def test_materiality_uses_jev_per_headline_when_flag_on(monkeypatch):
 
     monkeypatch.setattr(jev_client, "_get_client", lambda: _StatefulClient())
     r = materiality_check(
-        ["Fed hikes 25bp", "SPY reaches new high"], {"AAPL", "MSFT"},
+        ["AAPL beats on iPhone demand", "SPY reaches new high"],
+        {"AAPL", "MSFT"},
     )
     assert r.from_jev is True
-    assert r.material is True             # 0.85 flips it
+    assert r.material is True             # H1: 0.85 + AAPL mentioned
     assert call_count["n"] == 2           # one call per headline
     assert 0.84 < r.confidence < 0.86     # max prob when material
     # per-headline breakdown carries the audit trail
@@ -253,11 +286,51 @@ def test_materiality_per_headline_any_one_material_flips_batch(monkeypatch):
             return _FakeResponse({"material": _FakeAnswer(noul=noul)})
 
     monkeypatch.setattr(jev_client, "_get_client", lambda: _StatefulClient())
+    # Headline 4 names NVDA so the market-moving prob of 0.92 flips
+    # the arm; other headlines are generic noise, so even their mm
+    # probs can't surface material under the new two-stage path.
     r = materiality_check(
-        ["a"*20, "b"*20, "c"*20, "d"*20, "e"*20], {"NVDA"},
+        ["a"*20, "b"*20, "c"*20, "NVDA guidance raised", "e"*20], {"NVDA"},
     )
     assert r.material is True
     assert r.confidence == 0.92
+
+
+def test_materiality_contagion_reserve_flips_without_ticker_mention(monkeypatch):
+    """Stage 2b: a market-moving headline that doesn't name any held
+    ticker still gets a chance via the per-arm Jev call so sector
+    / correlation contagion can flip it material. Specifically covers
+    the arm-B regression we hit after the first two-stage refactor cut
+    this out."""
+    monkeypatch.setenv("AGENTIC_JEV_MATERIALITY_ENABLED", "1")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fake-key")
+
+    # Stateful client: first call for each headline (stage 1 under the
+    # "market_moving" question key) returns 0.80 -> market-moving.
+    # Second call (stage 2b per-arm) returns 0.90, True -> material to
+    # this portfolio despite no ticker mention in the headline.
+    stage_calls = {"n": 0}
+
+    class _TwoStageClient:
+        def system_one(self, *, state, questions):
+            stage_calls["n"] += 1
+            # Alternate: odd = stage-1 answer, even = stage-2b answer
+            noul = 0.80 if stage_calls["n"] % 2 == 1 else 0.90
+            return _FakeResponse({"material": _FakeAnswer(noul=noul)})
+
+    monkeypatch.setattr(jev_client, "_get_client", lambda: _TwoStageClient())
+    # Portfolio holds MSFT; headline is about CRM. Direct ticker-mention
+    # path would mark not-material. Contagion reserve lets the LLM say
+    # "software sector read-through" and flip it.
+    r = materiality_check(
+        ["CRM slides on Braze acquisition concerns"], {"MSFT"},
+    )
+    assert r.material is True
+    assert stage_calls["n"] == 2  # stage 1 + stage 2b both fired
+    # The per_headline rollup carries the stage-2b probability (not the
+    # stage-1 one) because stage-2b's answer is the authoritative
+    # per-arm verdict.
+    assert r.per_headline[0][1] == 0.90
 
 
 def test_materiality_low_prob_all_returns_false(monkeypatch):
@@ -285,18 +358,26 @@ def test_materiality_low_prob_all_returns_false(monkeypatch):
     assert 0.75 < r.confidence < 0.77
 
 
-def test_materiality_per_headline_fallback_on_single_call_error(monkeypatch):
-    """If one Jev call in the loop errors, that headline falls back
-    to deterministic ticker-mention while other headlines still get
-    their Jev decision. Batch shouldn't abort entirely."""
+def test_materiality_per_headline_fallback_on_single_call_error(
+    monkeypatch, tmp_path,
+):
+    """If every Jev stage for a specific headline errors, that
+    headline falls through to the deterministic ticker-mention path.
+    Other headlines still get their Jev decision. Batch shouldn't
+    abort entirely."""
     monkeypatch.setenv("AGENTIC_JEV_MATERIALITY_ENABLED", "1")
     monkeypatch.setenv("TYPESAFE_API_KEY", "fake-key")
+    monkeypatch.setattr(jev_client, "_JEV_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(jev_client, "_JEV_MM_CACHE_DIR", tmp_path / "mm")
 
     class _FlakeyClient:
+        """First call succeeds (H1 stage-1), all later calls raise -
+        so H2's stage-1 AND the stage-1-fallback per-arm call both
+        error and we fall through to the deterministic path for H2."""
         def __init__(self): self.i = 0
         def system_one(self, *, state, questions):
             self.i += 1
-            if self.i == 2:
+            if self.i >= 2:
                 raise RuntimeError("simulated Jev flake")
             return _FakeResponse({"material": _FakeAnswer(noul=0.30)})
 
@@ -304,8 +385,8 @@ def test_materiality_per_headline_fallback_on_single_call_error(monkeypatch):
     r = materiality_check(
         ["headline A", "headline B mentions AAPL directly"], {"AAPL"},
     )
-    # H1: Jev returned 0.30 -> not material
-    # H2: Jev raised -> deterministic path -> mentioned=True -> material
+    # H1: stage-1 returned 0.30 -> short-circuits, not material.
+    # H2: every stage raised -> deterministic -> AAPL mentioned -> material.
     assert r.material is True
     assert r.from_jev is True  # overall still counts as Jev path
 
@@ -465,12 +546,14 @@ def test_materiality_parallel_preserves_per_headline_order(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "fake-key")
     monkeypatch.setenv("AGENTIC_JEV_MATERIALITY_MAX_WORKERS", "8")
 
+    # One headline names the held ticker so its 0.55 mm prob flips
+    # the arm; others are noise with no exposure.
     mapping = {
         "APPLE": 0.11,
         "BANANA": 0.22,
         "CHERRY": 0.33,
         "DATE": 0.44,
-        "ELDER": 0.55,
+        "ELDER XYZ update": 0.55,
     }
 
     class _JitteredClient(_ContentKeyedClient):
@@ -518,12 +601,17 @@ def test_materiality_parallel_partial_failure_falls_back_per_headline(
     assert r.from_jev is True
 
 
-def test_materiality_serial_when_max_workers_1(monkeypatch):
+def test_materiality_serial_when_max_workers_1(monkeypatch, tmp_path):
     """max_workers=1 must skip the thread pool entirely (no
     ThreadPoolExecutor overhead on quiet windows)."""
     monkeypatch.setenv("AGENTIC_JEV_MATERIALITY_ENABLED", "1")
     monkeypatch.setenv("TYPESAFE_API_KEY", "fake-key")
     monkeypatch.setenv("AGENTIC_JEV_MATERIALITY_MAX_WORKERS", "1")
+    # Isolate the on-disk cache; otherwise a cached decision from a
+    # prior test run can short-circuit the client and leave
+    # thread_names empty.
+    monkeypatch.setattr(jev_client, "_JEV_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(jev_client, "_JEV_MM_CACHE_DIR", tmp_path / "mm")
 
     class _CountingClient:
         def __init__(self):
