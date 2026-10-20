@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import useSWR from "swr";
 import {
   CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import type {
-  DivergencesResp, JevLatencyResp, MemoryResp,
+  DivergencesResp, MemoryResp,
   SignificanceResp, WhipsawsResp,
 } from "@/lib/api";
 import { fetcher } from "@/lib/api";
@@ -393,77 +393,6 @@ export function WhipsawTable() {
   );
 }
 
-/** Sparkline of Jev and Laya per-headline max latency across today's
- * gates. Reveals the tail-spike shape without opening the log. */
-export function GateLatencyChart() {
-  const { data } = useSWR<JevLatencyResp>(
-    "/api/experiment/jev-latency?limit=400",
-    fetcher,
-    { refreshInterval: 60_000 },
-  );
-  const merged = useMemo(() => {
-    if (!data) return [];
-    // Build a shared time index so the two series overlay cleanly.
-    const index: Record<string, { ts: string; jev?: number; laya?: number }> = {};
-    for (const r of data.jev) {
-      index[r.ts] = { ...(index[r.ts] ?? { ts: r.ts }), jev: r.ms_max };
-    }
-    for (const r of data.laya) {
-      index[r.ts] = { ...(index[r.ts] ?? { ts: r.ts }), laya: r.ms_max };
-    }
-    return Object.values(index).sort((a, b) => a.ts.localeCompare(b.ts));
-  }, [data]);
-  if (!data || merged.length === 0) {
-    return (
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">Gate per-headline latency</CardTitle>
-        </CardHeader>
-        <CardContent className="text-xs text-muted-foreground">loading…</CardContent>
-      </Card>
-    );
-  }
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm">
-          Gate per-headline latency
-          <span className="ml-2 text-xs font-normal text-muted-foreground">
-            max_ms per call · {data.jev.length} Jev · {data.laya.length} Laya
-          </span>
-        </CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="h-[180px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={merged}>
-              <CartesianGrid stroke="#22252b" strokeDasharray="3 3" />
-              <XAxis dataKey="ts" tick={{ fontSize: 10 }} stroke="#64748b"
-                     tickFormatter={(t) => (t as string).slice(0, 5)} />
-              <YAxis tick={{ fontSize: 10 }} stroke="#64748b"
-                     tickFormatter={(v) => `${v}ms`} />
-              <Tooltip
-                contentStyle={{
-                  background: "#0b0d10",
-                  border: "1px solid #22252b",
-                  fontSize: 12,
-                }}
-                formatter={(v) => `${v}ms`}
-              />
-              <Line type="monotone" dataKey="jev"
-                    stroke={armColor("C")} strokeWidth={1.5}
-                    dot={false} name="Jev (C)" />
-              <Line type="monotone" dataKey="laya"
-                    stroke={armColor("B")} strokeWidth={1.5}
-                    dot={false} name="Laya (B)" />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
 // Inline types for the status + jev-cache endpoints we introduced
 // alongside features-v1. Not yet lifted to lib/api.ts.
 type ArmStatus = {
@@ -824,39 +753,6 @@ export function ArmEquitySparklines() {
   );
 }
 
-/** Always-visible legend of what each arm's feature is. Non-interactive
- *  reference strip; keep it compact so it reads at a glance above the
- *  comparison tiles. */
-export function ArmLegendStrip() {
-  const ids = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm">Arm legend</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="grid grid-cols-3 gap-x-3 gap-y-1 text-[11px] md:grid-cols-5 xl:grid-cols-9">
-          {ids.map((id) => {
-            const lbl = armLabel(id);
-            return (
-              <div key={id} className="flex items-center gap-1.5"
-                   title={lbl.label}>
-                <span className="font-mono text-sm font-semibold"
-                      style={{ color: armColor(id) }}>
-                  {id}
-                </span>
-                <span className="truncate text-muted-foreground">
-                  {lbl.feature}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
 /** Stacked horizontal bar per arm: counts of batches rejected at each
  *  gate (materiality / drift / pre_check), plus trade_plan + submitted.
  *  Explains why some arms are quiet. */
@@ -948,12 +844,32 @@ type FeedRow = {
 // carry per_headline[{headline, material}] - the authoritative
 // per-arm gate decision. We also fold in news_received events to
 // stamp each headline with its arrival ts + ticker.
+//
+// Join-key length note: the backend truncates per_headline[].headline
+// to ~100 chars inside jev_materiality_gate events, while news_received
+// keeps the full headline. Keying both sides at the shorter length is
+// the only way to make the two streams line up without changing the
+// log schema; collisions on an 80-char prefix are vanishingly rare for
+// market headlines, which are already written to be unique at the first
+// clause.
+const HEADLINE_JOIN_LEN = 80;
+const headlineKey = (h: string | null | undefined): string =>
+  (h ?? "").trim().slice(0, HEADLINE_JOIN_LEN);
+
 async function fetchCrossArmNewsFeed(): Promise<FeedRow[]> {
   const armIds = "ABCDEFGHI".split("");
+  // Pull a deep per-arm buffer. The server mixes every event type into
+  // one tail - news_received comes in fast enough to evict older
+  // jev_materiality_gate records at smaller windows. Observed in prod:
+  // arm I at limit=400 was 393 news / 1 gate because the morning news
+  // flood pushed its gates out. A 2000-row window covers roughly two
+  // trading hours of history across all event types, enough for the
+  // 25 recent-news rows to always have gate decisions from arms that
+  // actually ran the gate.
   const perArm = await Promise.all(
     armIds.map(async (arm) => {
       try {
-        const r = await fetch(`/api/events?arm=${arm}&limit=400`);
+        const r = await fetch(`/api/events?arm=${arm}&limit=2000`);
         if (!r.ok) return { arm, events: [] as any[] };
         return { arm, events: (await r.json()) as any[] };
       } catch {
@@ -965,18 +881,21 @@ async function fetchCrossArmNewsFeed(): Promise<FeedRow[]> {
   // Pass 1: seed rows from news_received across every arm's event
   // stream. One headline can be fanned out to multiple tickers; we
   // collect them ALL into the row's `tickers` set so the arm-A
-  // ticker-based join (pass 2b) can match on any of them.
+  // ticker-based join (pass 2b) can match on any of them. Row's
+  // display headline keeps the full text; the map key is the
+  // 80-char join prefix.
   for (const { events } of perArm) {
     for (const ev of events) {
       if (ev.event !== "news_received") continue;
-      const key = (ev.headline ?? "").trim().slice(0, 200);
+      const key = headlineKey(ev.headline);
       if (!key) continue;
       let row = byHeadline.get(key);
       if (!row) {
+        const full = (ev.headline ?? "").trim();
         row = {
           ts: ev.ts, ticker: ev.ticker ?? "-",
           tickers: new Set<string>(),
-          headline: key,
+          headline: full || key,
           decisions: Object.fromEntries(armIds.map((a) => [a, null])),
         };
         byHeadline.set(key, row);
@@ -994,14 +913,14 @@ async function fetchCrossArmNewsFeed(): Promise<FeedRow[]> {
       const per = ev.per_headline as { headline: string; material: boolean }[];
       if (!Array.isArray(per)) continue;
       for (const ph of per) {
-        const key = (ph.headline ?? "").trim().slice(0, 200);
+        const key = headlineKey(ph.headline);
         if (!key) continue;
         let row = byHeadline.get(key);
         if (!row) {
           row = {
             ts: ev.ts, ticker: "-",
             tickers: new Set<string>(),
-            headline: key,
+            headline: (ph.headline ?? "").trim() || key,
             decisions: Object.fromEntries(armIds.map((a) => [a, null])),
           };
           byHeadline.set(key, row);
@@ -1079,7 +998,14 @@ export function NewsFeedTile() {
           </thead>
           <tbody>
             {rows.map((r, i) => {
-              const hhmmss = /T(\d{2}:\d{2}:\d{2})/.exec(r.ts)?.[1] ?? r.ts;
+              // Match the rest of the dashboard (AlertBanner,
+              // ExperimentCompare, PortfolioChart) by rendering in the
+              // viewer's local time. The old regex extracted the HH:MM:SS
+              // literal from the ISO string, which is UTC and drifted by
+              // the viewer's offset.
+              const hhmmss = new Date(r.ts).toLocaleTimeString([], {
+                hour12: false,
+              });
               return (
                 <tr key={`${r.ts}-${i}`} className="border-t border-slate-800">
                   <td className="py-1 pr-2 text-[11px]">{hhmmss}</td>

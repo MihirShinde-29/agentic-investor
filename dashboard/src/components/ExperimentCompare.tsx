@@ -26,8 +26,6 @@ import { decodeHtmlEntities } from "@/lib/htmlEntities";
 import { TIMEFRAMES, type Timeframe } from "@/lib/timeframe";
 import {
   ArmEquitySparklines,
-  ArmLegendStrip,
-  GateLatencyChart,
   GateWaterfallTile,
   LLMCostTile,
   MemoryStrip,
@@ -37,6 +35,7 @@ import {
   PositionGridTile,
   WhipsawTable,
 } from "@/components/ExperimentPanels";
+import { armLabel } from "@/lib/armLabels";
 
 // Positional palette for arms in display order (A, B, C, ...). The
 // 9-arm features-v1 run needs 9 distinct colors; the previous 5-entry
@@ -172,7 +171,6 @@ function PerArmSummaryCard({
             <thead className="text-xs uppercase text-muted-foreground">
               <tr className="border-b border-border/60">
                 <th className="py-2 text-left">arm</th>
-                <th className="py-2 text-left">account</th>
                 <th className="py-2 text-right">equity</th>
                 <th className="py-2 text-right">Δ $</th>
                 <th className="py-2 text-right">Δ %</th>
@@ -193,16 +191,21 @@ function PerArmSummaryCard({
             <tbody>
               {(summary?.arms ?? []).map((row, i) => {
                 const dPos = row.delta_dollars !== undefined && row.delta_dollars >= 0;
+                const lbl = armLabel(row.arm_id);
                 return (
                   <tr key={row.arm_id} className="border-b border-border/40">
-                    <td className="py-2 font-medium">
-                      <span
-                        className="inline-block size-2 rounded-full"
-                        style={{ backgroundColor: ARM_COLORS[i % ARM_COLORS.length] }}
-                      />
-                      <span className="ml-2">{row.arm_id}</span>
+                    <td className="py-2 font-medium" title={lbl.label}>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="inline-block size-2 rounded-full"
+                          style={{ backgroundColor: ARM_COLORS[i % ARM_COLORS.length] }}
+                        />
+                        <span>{row.arm_id}</span>
+                        <span className="text-[11px] font-normal text-muted-foreground">
+                          {lbl.feature}
+                        </span>
+                      </div>
                     </td>
-                    <td className="py-2 text-muted-foreground">{row.account}</td>
                     <td className="py-2 text-right tabular-nums">{fmtUsd(row.equity)}</td>
                     <td className={cn(
                       "py-2 text-right tabular-nums",
@@ -436,7 +439,6 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
 
   return (
     <div className="space-y-4">
-      <ArmLegendStrip />
       <PerArmSummaryCard summary={summary} spyPct={(() => {
         const pts = benchResp?.points ?? [];
         return pts.length > 0 ? pts[pts.length - 1].pct : null;
@@ -616,7 +618,6 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
 
       {/* Diagnostics. */}
       <WhipsawTable />
-      <GateLatencyChart />
 
       <Card>
         <CardHeader>

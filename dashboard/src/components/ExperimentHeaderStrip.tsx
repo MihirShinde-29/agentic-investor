@@ -1,6 +1,7 @@
 import useSWR from "swr";
-import { Database, DollarSign, Users, Zap } from "lucide-react";
+import { Database, DollarSign, Gauge, Users, Zap } from "lucide-react";
 import { fetcher } from "@/lib/api";
+import type { JevLatencyResp } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // Daily caps live in `src/agentic_investor/flags.py`. Mirror the
@@ -65,6 +66,10 @@ export function ExperimentHeaderStrip() {
   const { data: jev } = useSWR<JevCacheResp>(
     "/api/experiment/jev-cache", fetcher, { refreshInterval: 15_000 },
   );
+  const { data: lat } = useSWR<JevLatencyResp>(
+    "/api/experiment/jev-latency?limit=400",
+    fetcher, { refreshInterval: 60_000 },
+  );
 
   const arms = status?.arms ?? [];
   const total = arms.length;
@@ -87,6 +92,17 @@ export function ExperimentHeaderStrip() {
   const jevStores = jev?.stores ?? 0;
   const jevRate = jev?.hit_rate_pct ?? 0;
 
+  // p95 of per-headline ms_max over today's Jev calls; shows the
+  // tail-latency shape as one number instead of a sparkline.
+  const jevMs = (lat?.jev ?? []).map((r) => r.ms_max).sort((a, b) => a - b);
+  const p95 = jevMs.length > 0
+    ? jevMs[Math.min(jevMs.length - 1, Math.floor(jevMs.length * 0.95))]
+    : 0;
+  const pMax = jevMs.length > 0 ? jevMs[jevMs.length - 1] : 0;
+  const latAccent = p95 >= 1000 ? "text-danger"
+    : p95 >= 500 ? "text-amber-300"
+    : "text-foreground";
+
   const cc: NonNullable<StatusResp["cache_counts"]> =
     status?.cache_counts ?? {
       xai_spend_usd: 0, ensemble_spend_usd: 0,
@@ -98,7 +114,7 @@ export function ExperimentHeaderStrip() {
     + (cc.social_today ?? 0);
 
   return (
-    <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-5">
       <Tile
         icon={Users}
         label="Arms trading today"
@@ -125,6 +141,15 @@ export function ExperimentHeaderStrip() {
         value={`${jevRate.toFixed(0)}%`}
         hint={`${jevHits} hits · ${jevStores} stores`}
         accent={jevRate >= 30 ? "text-success" : "text-foreground"}
+      />
+      <Tile
+        icon={Gauge}
+        label="Gate p95"
+        value={jevMs.length > 0 ? `${Math.round(p95)}ms` : "—"}
+        hint={jevMs.length > 0
+          ? `n=${jevMs.length} · max ${Math.round(pMax)}ms`
+          : "no gate calls yet"}
+        accent={latAccent}
       />
       <Tile
         icon={Database}
