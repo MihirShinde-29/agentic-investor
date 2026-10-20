@@ -42,6 +42,26 @@ OUT_DIR = REPO / "out" / "eod"
 POSTMORTEM_DIR = REPO / "out" / "postmortems"
 ANALYTICS_DIR = REPO / "out" / "analytics"
 
+
+def _venv_python() -> str:
+    """Repo .venv python if present, else the current interpreter.
+
+    Sub-steps call `scripts/*.py` and need alpaca / instructor /
+    agentic_investor on the import path. If someone invokes this
+    with system python, all those imports fail silently and the
+    report comes out missing the snapshot, forward-pnl and judge.
+    """
+    for candidate in (
+        REPO / ".venv" / "Scripts" / "python.exe",
+        REPO / ".venv" / "bin" / "python",
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+_PY = _venv_python()
+
 # Thresholds for the issues scanner. Baseline Jev latency is ~250 ms
 # per-headline; anything 2x+ is a tail. memory_recycle events are
 # unconditionally flagged - they mean the supervisor killed an arm.
@@ -502,6 +522,11 @@ def main() -> int:
                          "from (default: legacy A/B/C)")
     args = ap.parse_args()
 
+    if _PY != sys.executable:
+        print(f"[eod] re-launching under venv python: {_PY}", flush=True)
+        rc = subprocess.run([_PY, *sys.argv]).returncode
+        sys.exit(rc)
+
     day = args.date or date.today().isoformat()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -511,7 +536,7 @@ def main() -> int:
     print(f"[eod] snapshot: {len(snaps)} arm(s) reachable")
 
     print("[eod] close_postmortem...")
-    pm_cmd = [sys.executable, "scripts/close_postmortem.py",
+    pm_cmd = [_PY, "scripts/close_postmortem.py",
               "--date", day]
     if args.experiment:
         pm_cmd += ["--experiment", args.experiment]
@@ -523,7 +548,7 @@ def main() -> int:
     gd_blocks: list[str] = []
     gd_last_rc = 0
     for pair in pairs:
-        gd_cmd = [sys.executable, "scripts/gate_divergences.py",
+        gd_cmd = [_PY, "scripts/gate_divergences.py",
                   "--date", day, "--with-forward-pnl",
                   "--pair", f"{pair[0]},{pair[1]}"]
         if args.experiment:
@@ -537,14 +562,14 @@ def main() -> int:
 
     print(f"[eod] ab_significance --since {args.since}...")
     sig_rc, sig_out = _run(
-        [sys.executable, "scripts/ab_significance.py",
+        [_PY, "scripts/ab_significance.py",
          "--since", args.since],
         "ab_significance",
     )
     print(f"[eod] ab_significance rc={sig_rc}")
 
     print("[eod] calibration_curve...")
-    cal_cmd = [sys.executable, "scripts/calibration_curve.py",
+    cal_cmd = [_PY, "scripts/calibration_curve.py",
                "--date", day, "--since", args.since]
     if args.experiment:
         cal_cmd += ["--experiment", args.experiment]
@@ -552,7 +577,7 @@ def main() -> int:
     print(f"[eod] calibration_curve rc={cal_rc}")
 
     print("[eod] llm_judge_commentary...")
-    jd_cmd = [sys.executable, "scripts/llm_judge_commentary.py",
+    jd_cmd = [_PY, "scripts/llm_judge_commentary.py",
               "--date", day]
     if args.experiment:
         jd_cmd += ["--experiment", args.experiment]
