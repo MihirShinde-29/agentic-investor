@@ -31,13 +31,86 @@ Design notes:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
+import tempfile
 import threading
-from dataclasses import dataclass
+import time as _time_module
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Cross-arm disk cache for materiality decisions. Each arm runs in
+# its own subprocess, so the filesystem is the only free IPC. Key
+# includes the portfolio tickers because the gate prompt is
+# portfolio-aware; TTL is short so a batch that was non-material
+# at 09:35 can flip material at 09:45 if the ticker moves.
+_JEV_CACHE_DIR = Path(".cache") / "jev"
+_JEV_CACHE_TTL_SEC = 300.0
+_JEV_CACHE_VERSION = "v1"
+
+
+def _jev_cache_key(
+    headlines: list[str], portfolio_tickers: set[str],
+) -> str:
+    norm_h = sorted((h or "").strip() for h in headlines)
+    norm_p = sorted(t.upper() for t in portfolio_tickers)
+    payload = json.dumps(
+        {"v": _JEV_CACHE_VERSION, "h": norm_h, "p": norm_p},
+        separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _jev_cache_read(path: Path) -> MaterialityResult | None:
+    try:
+        if not path.exists():
+            return None
+        age = _time_module.time() - path.stat().st_mtime
+        if age > _JEV_CACHE_TTL_SEC:
+            return None
+        with path.open(encoding="utf-8") as f:
+            d = json.load(f)
+        per = tuple(tuple(x) for x in d.get("per_headline", ()))
+        return MaterialityResult(
+            material=bool(d["material"]),
+            confidence=float(d["confidence"]),
+            from_jev=bool(d.get("from_jev", True)),
+            per_headline=per,
+            jev_ms_total=float(d.get("jev_ms_total", 0.0)),
+            jev_ms_max=float(d.get("jev_ms_max", 0.0)),
+        )
+    except (OSError, ValueError, KeyError) as e:
+        logger.debug("jev cache read failed for %s: %s", path.name, e)
+        return None
+
+
+def _jev_cache_write(path: Path, result: MaterialityResult) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        d = asdict(result)
+        # tuples -> lists for json
+        d["per_headline"] = [list(x) for x in result.per_headline]
+        # Atomic rename so a concurrent reader never sees a half-written file.
+        fd, tmp = tempfile.mkstemp(
+            dir=str(path.parent), prefix=path.name + ".", suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        logger.debug("jev cache write failed for %s: %s", path.name, e)
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +409,17 @@ def materiality_check(
         return _deterministic_materiality(headlines, portfolio_tickers)
     if not headlines:
         return MaterialityResult(material=False, confidence=1.0, from_jev=False)
+
+    # Shared cross-arm cache. Portfolio-dependent key, 5-min TTL.
+    cache_key = _jev_cache_key(headlines, portfolio_tickers)
+    cache_path = _JEV_CACHE_DIR / f"{cache_key}.json"
+    cached = _jev_cache_read(cache_path)
+    if cached is not None:
+        logger.info(
+            "jev_cache_hit key=%s material=%s confidence=%.2f",
+            cache_key[:12], cached.material, cached.confidence,
+        )
+        return cached
     try:
         max_workers = max(1, int(flags.JEV_MATERIALITY_MAX_WORKERS or 1))
         up_port = {t.upper() for t in portfolio_tickers}
@@ -382,7 +466,7 @@ def materiality_check(
             conf = max_prob
         else:
             conf = min(1.0, abs(max_prob - 0.5) * 2.0)
-        return MaterialityResult(
+        result = MaterialityResult(
             material=any_material,
             confidence=conf,
             from_jev=True,
@@ -390,6 +474,15 @@ def materiality_check(
             jev_ms_total=ms_total,
             jev_ms_max=ms_max,
         )
+        # Only cache clean Jev results. The deterministic fallback is
+        # not cached so a transient Jev outage can't pin it for 5 min.
+        _jev_cache_write(cache_path, result)
+        logger.info(
+            "jev_cache_store key=%s material=%s confidence=%.2f ms_total=%.0f",
+            cache_key[:12], result.material, result.confidence,
+            result.jev_ms_total,
+        )
+        return result
     except Exception as e:  # noqa: BLE001
         logger.warning(
             "jev_client.materiality_check unexpected failure (%s); "
