@@ -160,6 +160,93 @@ def test_cap_single_position_passes_through(monkeypatch):
     assert events == []
 
 
+# --- single-ticker concentration cap (pass 1) -----------------------------
+
+def test_single_cap_trims_mega_concentration(monkeypatch):
+    """85% in one ticker is the real arm D failure mode - no pair,
+    so the pair-cap can't help. Single-cap must bring it down to the
+    cap and move the excess to cash."""
+    monkeypatch.setattr(
+        "agentic_investor.orchestrator.correlation_cap.get_daily_returns",
+        lambda t, now=None: [0.01 * i for i in range(40)],
+    )
+    alloc = _alloc({"CRM": 85.0}, 15.0)
+    out, notes, events = apply_correlation_cap(
+        alloc, 0.5, 35.0, single_cap_pct=40.0,
+    )
+    weights = {p.ticker: p.weight_pct for p in out.positions}
+    assert abs(weights["CRM"] - 40.0) < 0.05
+    # 45pp excess flows to cash: 15 + 45 = 60
+    assert abs(out.cash_pct - 60.0) < 0.1
+    assert any(e["action"] == "concentration_cap" for e in events)
+    cc = next(e for e in events if e["action"] == "concentration_cap")
+    assert cc["ticker"] == "CRM"
+    assert cc["weight_before_pct"] == 85.0
+    assert cc["weight_after_pct"] == 40.0
+
+
+def test_single_cap_disabled_when_none(monkeypatch):
+    """Legacy callers that pass single_cap_pct=None keep the old pair-
+    only behavior - a single 85% position stays at 85%."""
+    monkeypatch.setattr(
+        "agentic_investor.orchestrator.correlation_cap.get_daily_returns",
+        lambda t, now=None: [0.01 * i for i in range(40)],
+    )
+    alloc = _alloc({"CRM": 85.0}, 15.0)
+    out, _, events = apply_correlation_cap(alloc, 0.5, 35.0)
+    assert out.positions[0].weight_pct == 85.0
+    assert events == []
+
+
+def test_single_cap_runs_before_pair_cap(monkeypatch):
+    """Concentration cap fires first so the pair-cap sees reduced
+    weights. Here CRM 70 + RTX 30 would both be oversized together,
+    but single-cap first trims CRM to 40, so the pair joint is 70pp
+    on the second pass."""
+    monkeypatch.setattr(
+        "agentic_investor.orchestrator.correlation_cap.get_daily_returns",
+        lambda t, now=None: [0.01 * i for i in range(40)],
+    )
+    alloc = _alloc({"CRM": 70.0, "RTX": 30.0}, 0.0)
+    out, _, events = apply_correlation_cap(
+        alloc, 0.5, 35.0, single_cap_pct=40.0,
+    )
+    weights = {p.ticker: p.weight_pct for p in out.positions}
+    # CRM trimmed first (70 -> 40), then pair cap on joint 70 -> 35.
+    # 40 + 30 = 70, scale 35/70 = 0.5, so CRM -> 20, RTX -> 15.
+    assert abs(weights["CRM"] - 20.0) < 0.1
+    assert abs(weights["RTX"] - 15.0) < 0.1
+    # Both passes fired an event
+    kinds = sorted(e["action"] for e in events)
+    assert kinds == ["concentration_cap", "correlation_cap"]
+
+
+def test_single_cap_leaves_below_cap_alone(monkeypatch):
+    """A 35% position with single-cap=40 stays at 35."""
+    monkeypatch.setattr(
+        "agentic_investor.orchestrator.correlation_cap.get_daily_returns",
+        lambda t, now=None: [0.01 * i for i in range(40)],
+    )
+    alloc = _alloc({"CRM": 35.0}, 65.0)
+    out, _, events = apply_correlation_cap(
+        alloc, 0.5, 35.0, single_cap_pct=40.0,
+    )
+    assert out.positions[0].weight_pct == 35.0
+    assert out.cash_pct == 65.0
+    assert events == []
+
+
+def test_zero_positions_pass_through(monkeypatch):
+    """All-cash allocation - no pass should raise."""
+    alloc = _alloc({}, 100.0)
+    out, notes, events = apply_correlation_cap(
+        alloc, 0.5, 35.0, single_cap_pct=40.0,
+    )
+    assert out.cash_pct == 100.0
+    assert notes == []
+    assert events == []
+
+
 def test_cap_handles_short_history_pair(monkeypatch):
     """Ticker with <30 bars should silently drop its pairs rather
     than raise or produce a bogus correlation."""

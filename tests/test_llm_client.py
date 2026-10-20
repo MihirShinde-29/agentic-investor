@@ -108,3 +108,53 @@ def test_format_zero_calls():
     )
 
     assert "0 calls" in format_call_stats(_CallStats())
+
+
+# max_tokens plumbing
+
+
+def test_structured_complete_passes_max_tokens(monkeypatch):
+    """When max_tokens is set it must land in the completions.create call.
+
+    Guards the arm E Haiku fix: Anthropic's output cap at 4096 tokens
+    chops the trailing fields of a 20-ticker Allocation; we bump it to
+    8192 for anthropic/claude-* so the ensemble doesn't burn 6 retries.
+    """
+    from pydantic import BaseModel
+
+    from agentic_investor.llm import client as llm_client
+
+    class _Dummy(BaseModel):
+        value: int
+
+    captured: dict = {}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return _Dummy(value=1)
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeClient:
+        chat = _FakeChat()
+
+    from agentic_investor.orchestrator import recorder
+
+    monkeypatch.setattr(llm_client, "_client", _FakeClient())
+    monkeypatch.setattr(recorder, "try_replay", lambda *a, **kw: (False, None))
+    monkeypatch.setattr(recorder, "is_recording", lambda: False)
+
+    llm_client.structured_complete(
+        _Dummy, [{"role": "user", "content": "hi"}],
+        model="anthropic/claude-haiku-4-5", max_tokens=8192,
+    )
+    assert captured.get("max_tokens") == 8192
+
+    captured.clear()
+    llm_client.structured_complete(
+        _Dummy, [{"role": "user", "content": "hi"}],
+        model="gpt-4o-mini",
+    )
+    assert "max_tokens" not in captured

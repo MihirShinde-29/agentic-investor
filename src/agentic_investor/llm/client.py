@@ -328,6 +328,7 @@ def structured_complete[T: BaseModel](
     temperature: float | None = None,
     max_retries: int = 7,
     timeout: float = 120.0,
+    max_tokens: int | None = None,
 ) -> T:
     """Call the LLM and return a validated instance of response_model.
 
@@ -391,15 +392,18 @@ def structured_complete[T: BaseModel](
             )
         return replay_obj
 
+    create_kwargs: dict = {
+        "model": effective_model,
+        "messages": messages,
+        "response_model": response_model,
+        "temperature": s.llm_temperature if temperature is None else temperature,
+        "max_retries": max_retries,
+        "timeout": timeout,
+    }
+    if max_tokens is not None:
+        create_kwargs["max_tokens"] = max_tokens
     try:
-        result = _client.chat.completions.create(
-            model=effective_model,
-            messages=messages,
-            response_model=response_model,
-            temperature=s.llm_temperature if temperature is None else temperature,
-            max_retries=max_retries,
-            timeout=timeout,
-        )
+        result = _client.chat.completions.create(**create_kwargs)
     except InstructorRetryException as exc:
         _log_instructor_failure(exc, response_model, messages)
         raise

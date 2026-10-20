@@ -1145,6 +1145,25 @@ _CROSS_MODEL_DEFAULT_PAIR = ("gpt-4o-mini", "anthropic/claude-haiku-4-5")
 _ENSEMBLE_SPEND_DIR = Path(".cache") / "ensemble"
 
 
+def _max_tokens_for(model: str) -> int | None:
+    """Per-model output budget for structured Allocation calls.
+
+    Anthropic chat completions through litellm default to a 4096-token
+    output cap, which truncates tool_call arguments for a full
+    Allocation on a 20-ticker universe (bull_case + bear_case +
+    disqualifiers + per-position reasoning). The truncation drops the
+    trailing portfolio_rationale / positions / cash_pct fields, which
+    triggers 6 instructor retries that all fail the same way. Giving
+    Anthropic 8192 tokens leaves slack without raising spend meaningfully
+    (output tokens are the small share on Haiku). OpenAI already allows
+    the full window by default, so leave it unset.
+    """
+    name = (model or "").lower()
+    if "anthropic" in name or "claude" in name:
+        return 8192
+    return None
+
+
 def _ensemble_spend_path(now: datetime) -> Path:
     return _ENSEMBLE_SPEND_DIR / f"arm_e_spend_{now.date().isoformat()}.json"
 
@@ -1366,8 +1385,11 @@ def _ensemble_allocate(
             _pre_cost = get_call_stats().estimated_cost_usd
             with ThreadPoolExecutor(max_workers=len(models)) as ex:
                 futures = {
-                    ex.submit(structured_complete,
-                              Allocation, messages, model=m): m
+                    ex.submit(
+                        structured_complete,
+                        Allocation, messages, model=m,
+                        max_tokens=_max_tokens_for(m),
+                    ): m
                     for m in models
                 }
                 for fut in as_completed(futures):
@@ -1388,7 +1410,10 @@ def _ensemble_allocate(
             for m in models:
                 try:
                     samples.append(
-                        structured_complete(Allocation, messages, model=m)
+                        structured_complete(
+                            Allocation, messages, model=m,
+                            max_tokens=_max_tokens_for(m),
+                        )
                     )
                 except Exception as e:  # noqa: BLE001
                     logger.warning(
@@ -1477,15 +1502,17 @@ def repair(state: GraphState) -> dict:
     repaired, notes, events = repair_allocation(state["allocation"], profile)
 
     from agentic_investor.flags import flags
-    if flags.CORRELATION_AWARE_ENABLED and len(repaired.positions) >= 2:
+    if flags.CORRELATION_AWARE_ENABLED and len(repaired.positions) >= 1:
         try:
             from agentic_investor.orchestrator.correlation_cap import (
                 apply_correlation_cap,
             )
+            single_cap = float(flags.CORRELATION_SINGLE_CAP_PCT)
             repaired, cap_notes, cap_events = apply_correlation_cap(
                 repaired,
                 rho_threshold=float(flags.CORRELATION_CAP_RHO),
                 joint_cap_pct=float(flags.CORRELATION_CAP_JOINT_PCT),
+                single_cap_pct=single_cap if single_cap > 0 else None,
             )
             notes.extend(cap_notes)
             events.extend(cap_events)

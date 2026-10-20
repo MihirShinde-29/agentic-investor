@@ -307,15 +307,26 @@ _register(
     "unconstrained if any ticker has <30 bars.",
 )
 _register(
-    "AGENTIC_CORRELATION_CAP_RHO", 0.6, "float",
+    "AGENTIC_CORRELATION_CAP_RHO", 0.5, "float",
     "Correlation threshold at which the joint-weight cap kicks in. "
-    "Only consulted when AGENTIC_CORRELATION_AWARE_ENABLED=1.",
+    "Only consulted when AGENTIC_CORRELATION_AWARE_ENABLED=1. Dropped "
+    "from 0.6 on 2026-10-20 after seeing the arm D holding universe "
+    "run with max pairwise correlation ~0.50 (DIS+V) over the trailing "
+    "60-day window, so the 0.6 default never bound.",
 )
 _register(
     "AGENTIC_CORRELATION_CAP_JOINT_PCT", 35.0, "float",
     "Max joint weight (percentage points) for a pair of tickers whose "
     "correlation exceeds AGENTIC_CORRELATION_CAP_RHO. Only consulted "
     "when AGENTIC_CORRELATION_AWARE_ENABLED=1.",
+)
+_register(
+    "AGENTIC_CORRELATION_SINGLE_CAP_PCT", 40.0, "float",
+    "Max single-ticker weight (percentage points) under the correlation "
+    "feature. Any position above this is scaled down and the excess "
+    "flows to cash. Added 2026-10-20 after arm D proposed 85% in CRM; "
+    "the pair-cap can't help when there's no pair. 0 disables. Only "
+    "consulted when AGENTIC_CORRELATION_AWARE_ENABLED=1.",
 )
 _register(
     "AGENTIC_CROSS_MODEL_ENSEMBLE_ENABLED", False, "bool_01",

@@ -135,25 +135,78 @@ def apply_correlation_cap(
     rho_threshold: float,
     joint_cap_pct: float,
     *,
+    single_cap_pct: float | None = None,
     now: datetime | None = None,
 ) -> tuple[Allocation, list[str], list[dict]]:
     """Return (adjusted_allocation, notes, events).
 
-    Walk every unordered pair of positions in `allocation`, pull cached
-    daily returns, and for any pair whose correlation exceeds
-    `rho_threshold` AND whose joint weight exceeds `joint_cap_pct`,
-    scale both weights down proportionally so their sum lands at the
-    cap. Excess flows to cash. Events feed the session recorder so
-    cap firings are grep-able.
+    Two passes, in order:
 
-    Order of resolution: highest-correlation pair first. A ticker
-    already clipped by a previous pair is re-evaluated at its new
-    weight on the next iteration, so a three-way cluster (NVDA / MSFT /
-    AVGO) collapses correctly through sequential pair fixes.
+      1. Single-ticker concentration cap. Any position whose weight
+         exceeds `single_cap_pct` is trimmed down to that cap; the
+         excess flows to cash. Skipped when `single_cap_pct` is None,
+         which keeps the legacy pair-only behavior for callers that
+         haven't opted in. A single position at 85% in one name is
+         maximally correlated with itself (rho=1.0 trivially), so
+         capping concentration fits the feature's intent even though
+         there is no "pair" involved.
+
+      2. Pair-wise correlation cap. Walk every unordered pair, pull
+         cached daily returns, and for any pair whose correlation
+         exceeds `rho_threshold` AND whose joint weight exceeds
+         `joint_cap_pct`, scale both weights down proportionally so
+         their sum lands at the cap. Excess flows to cash.
+
+    Events feed the session recorder so cap firings are grep-able.
+
+    Order of resolution within pass 2: highest-correlation pair first.
+    A ticker already clipped by a previous pair (or by pass 1) is
+    re-evaluated at its new weight on the next iteration, so a
+    three-way cluster collapses correctly through sequential fixes.
     """
     positions = list(allocation.positions)
-    if len(positions) < 2:
+    if not positions:
         return allocation, [], []
+
+    notes: list[str] = []
+    events: list[dict] = []
+    cash_pct = float(allocation.cash_pct)
+    cash_dollars = float(allocation.cash_dollars)
+
+    # Pass 1: single-ticker concentration cap.
+    if single_cap_pct is not None and single_cap_pct > 0:
+        for p in positions:
+            if p.weight_pct <= single_cap_pct:
+                continue
+            before_pct = p.weight_pct
+            before_dollars = p.dollars
+            scale = single_cap_pct / before_pct
+            new_pct = round(before_pct * scale, 2)
+            new_dollars = round(before_dollars * scale, 2)
+            pp_to_cash = round(before_pct - new_pct, 2)
+            dollars_to_cash = round(before_dollars - new_dollars, 2)
+            p.weight_pct = new_pct
+            p.dollars = new_dollars
+            cash_pct = round(cash_pct + pp_to_cash, 2)
+            cash_dollars = round(cash_dollars + dollars_to_cash, 2)
+            notes.append(
+                f"concentration-cap: {p.ticker} {before_pct:.1f}pp "
+                f"-> {single_cap_pct:.1f}pp; {pp_to_cash:.1f}pp to cash"
+            )
+            events.append({
+                "action": "concentration_cap",
+                "ticker": p.ticker,
+                "weight_before_pct": round(before_pct, 2),
+                "weight_after_pct": new_pct,
+                "pp_to_cash": pp_to_cash,
+                "cap_single_pct": single_cap_pct,
+            })
+
+    if len(positions) < 2:
+        # Pass 2 is pair-wise; skip the yfinance fetches entirely when
+        # there's no pair to score.
+        _sweep_cash_residual(positions, cash_pct)
+        return _rebuild(allocation, positions, cash_pct, cash_dollars), notes, events
 
     returns = {p.ticker: get_daily_returns(p.ticker, now=now) for p in positions}
 
@@ -173,10 +226,6 @@ def apply_correlation_cap(
                 pairs.append((rho, i, j))
     pairs.sort(reverse=True)
 
-    notes: list[str] = []
-    events: list[dict] = []
-    cash_pct = float(allocation.cash_pct)
-    cash_dollars = float(allocation.cash_dollars)
     for _rho, i, j in pairs:
         a, b = positions[i], positions[j]
         joint = a.weight_pct + b.weight_pct
@@ -215,13 +264,22 @@ def apply_correlation_cap(
             "cap_joint_pct": joint_cap_pct,
         })
 
-    # Sweep residual so weights still sum to 100.
+    cash_pct = _sweep_cash_residual(positions, cash_pct)
+    return _rebuild(allocation, positions, cash_pct, cash_dollars), notes, events
+
+
+def _sweep_cash_residual(positions, cash_pct: float) -> float:
+    """Fold any sub-cent rounding leftover into cash so weights sum to 100."""
     total = sum(p.weight_pct for p in positions) + cash_pct
     residual = round(100.0 - total, 2)
     if abs(residual) > 0.01:
-        cash_pct = round(cash_pct + residual, 2)
+        return round(cash_pct + residual, 2)
+    return cash_pct
 
-    adjusted = Allocation(
+
+def _rebuild(allocation: Allocation, positions, cash_pct: float,
+             cash_dollars: float) -> Allocation:
+    return Allocation(
         reasoning=allocation.reasoning,
         positions=positions,
         cash_pct=cash_pct,
@@ -229,4 +287,3 @@ def apply_correlation_cap(
         portfolio_rationale=allocation.portfolio_rationale,
         on_deck_purge=allocation.on_deck_purge,
     )
-    return adjusted, notes, events
