@@ -225,3 +225,52 @@ def test_block_renders_label_and_posture(monkeypatch):
     assert "conservative" in block
     assert "VIX=34.0" in block
     assert ">=50%" in block or "50%" in block
+
+
+# --- FRED retry on transient failure ----------------------------------
+
+def test_fetch_fred_retries_on_timeout(monkeypatch):
+    """FRED fetch must retry on OSError (timeout is a subclass) so a
+    single-tick DGS10 blip doesn't null the regime signal for the day.
+    """
+    import io
+    import json as _json
+    calls = {"n": 0}
+
+    def _urlopen(url, timeout):  # noqa: ARG001
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise TimeoutError("read timed out")
+
+        class _R:
+            def read(self):
+                return _json.dumps({
+                    "observations": [{"value": "4.25"}],
+                }).encode("utf-8")
+
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        return _R()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+    v = mod._fetch_fred("DGS10", "fake-key")
+    assert v == 4.25
+    assert calls["n"] == 2
+
+
+def test_fetch_fred_gives_up_after_retries(monkeypatch):
+    calls = {"n": 0}
+
+    def _urlopen(url, timeout):  # noqa: ARG001
+        calls["n"] += 1
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+    v = mod._fetch_fred("DGS10", "fake-key")
+    assert v is None
+    # Default _FRED_RETRIES=2 means 3 total attempts (1 initial + 2 retries)
+    assert calls["n"] == mod._FRED_RETRIES + 1

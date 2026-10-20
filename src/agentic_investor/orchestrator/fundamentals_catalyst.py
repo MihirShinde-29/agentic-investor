@@ -19,6 +19,7 @@ Four axes, all daily-cached under .cache/fundamentals/:
 Flag: AGENTIC_FUNDAMENTALS_CATALYST_ENABLED (off by default).
 """
 
+import gzip
 import json
 import logging
 import os
@@ -81,7 +82,16 @@ def _http_get_json(url: str, headers: dict | None = None):
     req = urllib.request.Request(url, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_SEC) as r:  # noqa: S310
-            return json.loads(r.read().decode("utf-8"))
+            raw = r.read()
+            # SEC's edge started returning company_tickers.json with
+            # Content-Encoding: gzip on 2026-10. urllib does not
+            # auto-decompress, so decoding the gzipped bytes as UTF-8
+            # fails on the 0x1f 0x8b magic. Detect the magic (reliable
+            # across proxies that may strip the header) and gunzip.
+            enc = (r.headers.get("Content-Encoding") or "").lower()
+            if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return json.loads(raw.decode("utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as e:
         # Warn so a persistent Finnhub/EDGAR outage shows up in
         # experiment.out instead of silently rendering empty arm-H

@@ -33,6 +33,7 @@ Daily cache for every FRED series at .cache/regime/.
 import json
 import logging
 import os
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -47,7 +48,13 @@ logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path(".cache") / "regime"
 _FRED_URL = "https://api.stlouisfed.org/fred/series/observations"
-_HTTP_TIMEOUT_SEC = 6.0
+# FRED timeouts went from occasional to daily when the api.stlouisfed.org
+# edge got slower on 2026-10. 6s was tight even on a cold DNS. 15s plus
+# two short retries covers the recurring tail while still bounding the
+# regime fetch under a minute even if every series times out.
+_HTTP_TIMEOUT_SEC = 15.0
+_FRED_RETRIES = 2
+_FRED_BACKOFF_SEC = 1.5
 
 RegimeLabel = Literal["BULL", "SIDEWAYS", "BEAR", "CRASH", "UNKNOWN"]
 
@@ -143,20 +150,38 @@ def _save_cached_fred(series: str, day: str, value: float) -> None:
 def _fetch_fred(series: str, api_key: str) -> float | None:
     """Most recent observation for `series`. FRED sometimes returns
     "." for missing days, which we skip over so the response is the
-    most recent *real* print, not a hole."""
+    most recent *real* print, not a hole.
+
+    Retries once on timeout/OSError with a short linear backoff - the
+    api.stlouisfed.org edge recovers within a second or two, and a
+    second attempt on the same tick saves having to wait for the next
+    regime regen with stale cached data.
+    """
     qs = urllib.parse.urlencode({
         "series_id": series, "api_key": api_key, "file_type": "json",
         "sort_order": "desc", "limit": 7,
     })
     url = f"{_FRED_URL}?{qs}"
-    try:
-        with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT_SEC) as r:  # noqa: S310
-            payload = json.loads(r.read().decode("utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError) as e:
+    payload = None
+    last_err: Exception | None = None
+    for attempt in range(_FRED_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT_SEC) as r:  # noqa: S310
+                payload = json.loads(r.read().decode("utf-8"))
+            break
+        except (OSError, json.JSONDecodeError, ValueError) as e:
+            last_err = e
+            if attempt < _FRED_RETRIES:
+                time.sleep(_FRED_BACKOFF_SEC * (attempt + 1))
+                continue
+    if payload is None:
         # Promoted to warning on 2026-10-19 so a FRED outage surfaces
         # in experiment.out; UNKNOWN regime labels alone are too easy
         # to miss on a scan.
-        logger.warning("fred fetch failed for %s: %s", series, e)
+        logger.warning(
+            "fred fetch failed for %s (after %d attempts): %s",
+            series, _FRED_RETRIES + 1, last_err,
+        )
         return None
     for obs in payload.get("observations", []) or []:
         v = obs.get("value")

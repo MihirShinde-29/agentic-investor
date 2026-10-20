@@ -245,3 +245,66 @@ def test_block_empty_when_all_lookups_blank(monkeypatch):
     monkeypatch.setattr(mod, "_insider_for", lambda t, now: None)
     monkeypatch.setattr(mod, "_filings_for", lambda t, now: None)
     assert mod.build_fundamentals_catalyst_block(["NVDA"], now=_NOW) == ""
+
+
+# --- gzipped SEC response handling ---------------------------------------
+
+def test_http_get_json_decompresses_gzip(monkeypatch):
+    """SEC's edge started returning company_tickers.json with
+    Content-Encoding: gzip on 2026-10. The fetcher must detect and
+    gunzip, not try to decode gzipped bytes as UTF-8."""
+    import gzip as _gzip
+    import json as _json
+
+    payload = {"0": {"ticker": "AAPL", "cik_str": 320193}}
+    raw = _gzip.compress(_json.dumps(payload).encode("utf-8"))
+
+    class _R:
+        headers = {"Content-Encoding": "gzip"}
+        def read(self): return raw
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout: _R())
+    got = mod._http_get_json("https://www.sec.gov/files/company_tickers.json")
+    assert got == payload
+
+
+def test_http_get_json_falls_back_to_magic_bytes(monkeypatch):
+    """Proxies occasionally strip Content-Encoding while leaving the
+    gzipped body in place. Magic-byte sniff (0x1f 0x8b) covers that
+    case too."""
+    import gzip as _gzip
+    import json as _json
+
+    payload = {"ok": True}
+    raw = _gzip.compress(_json.dumps(payload).encode("utf-8"))
+
+    class _R:
+        headers: dict = {}  # no Content-Encoding header
+        def read(self): return raw
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout: _R())
+    got = mod._http_get_json("https://example/thing.json")
+    assert got == payload
+
+
+def test_http_get_json_plain_still_works(monkeypatch):
+    """Non-gzipped responses pass through unchanged."""
+    import json as _json
+    payload = {"a": 1}
+    raw = _json.dumps(payload).encode("utf-8")
+
+    class _R:
+        headers: dict = {}
+        def read(self): return raw
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen",
+                        lambda req, timeout: _R())
+    assert mod._http_get_json("https://example/plain.json") == payload
