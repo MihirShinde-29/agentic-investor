@@ -2553,10 +2553,17 @@ def run_event_loop(
                 or (now - last_reconcile_at).total_seconds() >= 60
             ):
                 try:
-                    from agentic_investor.tools.paper_store import reconcile_orders
-                    n_updated = reconcile_orders(broker)
+                    from agentic_investor.tools.paper_store import (
+                        reconcile_orders_detailed,
+                    )
+                    n_updated, new_fills = reconcile_orders_detailed(broker)
                     if n_updated and session:
                         session.log("orders_reconciled", {"updated": n_updated})
+                    # Paper broker never emits order_filled directly;
+                    # reconcile is our fill signal.
+                    if new_fills and session:
+                        for f in new_fills:
+                            session.log("order_filled", f)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("reconcile_orders failed: %s", e)
                 last_reconcile_at = now

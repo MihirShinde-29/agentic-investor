@@ -177,27 +177,43 @@ def record_order(
         conn.commit()
 
 
+_FILL_STATUSES = ("filled", "partially_filled")
+
+
 def reconcile_orders(broker, *, limit: int = 200, url: str | None = None) -> int:
     """Poll the broker for recent orders and update our mirror's fill status.
 
-    Alpaca is source of truth for state. We only see status="pending_new" at
-    submission time; fills, partial fills, cancels, rejects arrive
-    asynchronously. This closes the gap so paper-report shows real fill
-    prices instead of "-".
+    Thin backwards-compatible wrapper around `reconcile_orders_detailed`;
+    returns just the rows-changed count so existing callers and tests
+    keep working.
+    """
+    n, _ = reconcile_orders_detailed(broker, limit=limit, url=url)
+    return n
 
-    Returns count of rows whose state ACTUALLY changed. SQLite's UPDATE
-    rowcount counts matched-rows not changed-rows, so we add IS-NOT-DISTINCT
-    guards to only touch a row when at least one field would differ.
-    Otherwise every reconcile "updated" every mirrored order, spamming the
-    dashboard once per poll with a fake count of 96.
+
+def reconcile_orders_detailed(
+    broker, *, limit: int = 200, url: str | None = None,
+) -> tuple[int, list[dict]]:
+    """Poll the broker and update the paper_orders mirror.
+
+    Alpaca is source of truth. Submission gives us status="pending_new";
+    fills/cancels/rejects arrive asynchronously. SQLite's UPDATE rowcount
+    counts matched not changed, so IS-NOT-DISTINCT guards + .rowcount
+    give us the real changed count.
+
+    Returns (rows_changed, fill_transitions). fill_transitions is one
+    dict per order that just moved into filled/partially_filled:
+    {ticker, side, qty, filled_qty, filled_avg_price, broker_order_id,
+    client_order_id, filled_at, status}.
     """
     updated = 0
+    fills: list[dict] = []
     try:
         remote = broker.list_orders(limit=limit, status="all")
     except Exception:  # noqa: BLE001 - broker outage mustn't crash reconcile
-        return 0
+        return 0, []
     if not remote:
-        return 0
+        return 0, []
     with _connect(_resolve_url(url)) as conn:
         for o in remote:
             coid = getattr(o, "client_order_id", None) or ""
@@ -207,6 +223,15 @@ def reconcile_orders(broker, *, limit: int = 200, url: str | None = None) -> int
             new_filled_at = getattr(o, "filled_at", None)
             new_price = getattr(o, "filled_avg_price", None)
             new_id = getattr(o, "id", None)
+
+            # Capture old status before the UPDATE; otherwise the
+            # transition is lost once the row is overwritten.
+            old_row = conn.execute(
+                "SELECT status, ticker, side, qty FROM paper_orders "
+                "WHERE client_order_id = ?",
+                (coid,),
+            ).fetchone()
+
             cur = conn.execute(
                 """
                 UPDATE paper_orders SET
@@ -228,8 +253,25 @@ def reconcile_orders(broker, *, limit: int = 200, url: str | None = None) -> int
             )
             if cur.rowcount > 0:
                 updated += cur.rowcount
+                old_status = old_row[0] if old_row else None
+                moved_to_fill = (
+                    new_status in _FILL_STATUSES
+                    and old_status not in _FILL_STATUSES
+                )
+                if moved_to_fill and old_row:
+                    fills.append({
+                        "ticker": old_row[1],
+                        "side": old_row[2],
+                        "qty": old_row[3],
+                        "filled_qty": getattr(o, "filled_qty", None),
+                        "filled_avg_price": new_price,
+                        "broker_order_id": new_id,
+                        "client_order_id": coid,
+                        "filled_at": new_filled_at,
+                        "status": new_status,
+                    })
         conn.commit()
-    return updated
+    return updated, fills
 
 
 def list_orders(

@@ -6,6 +6,7 @@ from agentic_investor.tools.paper_broker import PaperOrder
 from agentic_investor.tools.paper_store import (
     list_orders,
     reconcile_orders,
+    reconcile_orders_detailed,
     record_order,
 )
 
@@ -104,3 +105,74 @@ def test_reconcile_survives_broker_outage(tmp_path):
             raise ConnectionError("network down")
     n = reconcile_orders(_Broken(), url=f"sqlite:///{tmp_path / 'test.db'}")
     assert n == 0
+
+
+def test_reconcile_detailed_returns_fill_transitions(tmp_path):
+    """A pending_new -> filled transition surfaces as a fill row so the
+    orchestrator loop can emit order_filled for each one."""
+    url = f"sqlite:///{tmp_path / 'test.db'}"
+    _submit_side_effect(url, coid="ai-fill-1")
+
+    broker = _MockBroker([
+        SimpleNamespace(
+            client_order_id="ai-fill-1", id="alp-7",
+            status="filled",
+            filled_at="2026-08-28T10:00:15Z",
+            filled_avg_price=100.25,
+            filled_qty=10,
+        )
+    ])
+    n, fills = reconcile_orders_detailed(broker, url=url)
+    assert n == 1
+    assert len(fills) == 1
+    f = fills[0]
+    assert f["ticker"] == "AAPL"
+    assert f["side"] == "buy"
+    assert f["qty"] == 10
+    assert f["filled_avg_price"] == 100.25
+    assert f["broker_order_id"] == "alp-7"
+    assert f["status"] == "filled"
+
+
+def test_reconcile_detailed_second_pass_doesnt_re_emit(tmp_path):
+    """Once an order is in the fill state, a second reconcile pass that
+    sees the same state must NOT re-emit the transition - otherwise the
+    judge sees duplicate fills on every 60s poll."""
+    url = f"sqlite:///{tmp_path / 'test.db'}"
+    _submit_side_effect(url, coid="ai-fill-2")
+
+    remote = [
+        SimpleNamespace(
+            client_order_id="ai-fill-2", id="alp-8",
+            status="filled",
+            filled_at="2026-08-28T10:00:15Z",
+            filled_avg_price=50.0,
+            filled_qty=10,
+        )
+    ]
+    n1, fills1 = reconcile_orders_detailed(_MockBroker(remote), url=url)
+    assert n1 == 1 and len(fills1) == 1
+
+    n2, fills2 = reconcile_orders_detailed(_MockBroker(remote), url=url)
+    assert n2 == 0
+    assert fills2 == []
+
+
+def test_reconcile_detailed_cancelled_is_not_a_fill(tmp_path):
+    """A pending_new -> cancelled transition changes rows but is NOT a
+    fill - should update the mirror without producing a fill row."""
+    url = f"sqlite:///{tmp_path / 'test.db'}"
+    _submit_side_effect(url, coid="ai-cancel-1")
+
+    broker = _MockBroker([
+        SimpleNamespace(
+            client_order_id="ai-cancel-1", id="alp-9",
+            status="cancelled",
+            filled_at=None,
+            filled_avg_price=None,
+            filled_qty=0,
+        )
+    ])
+    n, fills = reconcile_orders_detailed(broker, url=url)
+    assert n == 1
+    assert fills == []
