@@ -390,14 +390,18 @@ _register(
     "shaped read. Falls back to no-op on pytrends throttle.",
 )
 _register(
-    "AGENTIC_SOCIAL_GROK_DAILY_CAP_USD", 2.0, "float",
+    "AGENTIC_SOCIAL_GROK_DAILY_CAP_USD", 5.0, "float",
     "Hard per-UTC-day spend cap for arm I's Grok calls. Tracked in "
     ".cache/social/xai_spend_<day>.json; before every Grok call the "
     "running total is checked against this cap and the call is "
     "skipped (returning no social signal) once it would push over. "
     "Set to 0 to disable the cap entirely (dangerous - a stuck retry "
-    "loop could drain the xAI balance in a few hours). Default $2 is "
-    "roughly 2-3x the expected daily spend at normal regen cadence.",
+    "loop could drain the xAI balance in a few hours). Raised from "
+    "$2.00 to $5.00 on 2026-10-20 after the grok-4-fast + max_turns=1 "
+    "cost rework landed real cost at ~$0.08/call: 25 calls burned the "
+    "$2 cap by 16:01 (5.5h into the session) and left the arm silent "
+    "for the last hour of trading. $5 covers a full ~9h active window "
+    "with a 20% buffer.",
 )
 
 

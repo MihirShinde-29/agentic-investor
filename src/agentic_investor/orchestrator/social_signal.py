@@ -29,7 +29,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta as _timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -42,25 +42,74 @@ from agentic_investor.flags import flags
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path(".cache") / "social"
-_GROK_URL = "https://api.x.ai/v1/chat/completions"
-_GROK_MODEL = "grok-4.3"
-_GROK_TIMEOUT_SEC = 45.0
-_GROK_MAX_X_RESULTS = 8
+# Responses endpoint - xAI retired `search_parameters` on chat/completions
+# in Oct 2026 (returns 410 Gone). Live X search is now a tool on the
+# Responses API: tools=[{type: "x_search", ...}] with structured output
+# via text.format json_schema. See docs.x.ai/developers/tools/x-search.
+_GROK_URL = "https://api.x.ai/v1/responses"
+# grok-4-fast is the cheap-tier model with 128k context and $0.20 /
+# $0.50 per 1M tokens - 10x cheaper than grok-4.7 for per-ticker
+# sentiment classification, which doesn't need frontier reasoning.
+# Tokens are already a rounding error next to the x_search tool fee;
+# the model switch is defensive, the real spend knob is max_turns.
+_GROK_MODEL = "grok-4-fast"
+_GROK_TIMEOUT_SEC = 120.0
+# Cap x_search's internal search iterations. The tool is billed per
+# X item retrieved ($5 / 1k posts), not per call, so each extra
+# search round compounds cost. 1 turn is enough for sentiment reads
+# on 20+ tickers in a single-batch window; the previous unbounded
+# default was pulling ~200 posts per call at ~$1.00/call.
+_GROK_X_SEARCH_MAX_TURNS = 1
 _TRENDS_TIMEFRAME = "now 7-d"
 _TRENDS_RETRIES = 2
 _CACHE_TTL_MIN = 15
 _RENDER_CAP = 12
 
-# Grok 4.3 pricing on xAI as of 2026-10. Verify at docs.x.ai before
-# depending on these for anything beyond a soft daily cap.
-_GROK_PRICE_IN_PER_M = 1.25
-_GROK_PRICE_OUT_PER_M = 2.50
-# xAI live-search fee is per successful tool execution, not per
-# call; one Grok call with `search_parameters.mode=on` consumes
-# roughly max_search_results tool executions in the worst case. We
-# price conservatively at the request count * cost-per-call so the
-# daily cap trips earlier rather than later.
-_GROK_PRICE_SEARCH_PER_CALL = 0.005
+# Token prices for grok-4-fast base tier (<128k context prompt). Only
+# consulted when the API response omits cost_in_usd_ticks; the
+# authoritative cost accounting reads that field directly. Verify at
+# docs.x.ai/developers/models/grok-4-fast when migrating again.
+_GROK_PRICE_IN_PER_M = 0.20
+_GROK_PRICE_OUT_PER_M = 0.50
+# Conservative per-call fallback for the x_search tool fee when the
+# response omits cost accounting. Priced at ~40 posts * $5/1k = $0.20
+# to match a max_turns=1 call's typical fetch volume.
+_GROK_PRICE_SEARCH_PER_CALL = 0.20
+
+# `cost_in_usd_ticks` is scaled by 10^10 - 1 USD = 10,000,000,000 ticks
+# per docs.x.ai/developers/cost-tracking. Divide the field value by
+# this to get real dollars.
+_GROK_TICKS_PER_USD = 10_000_000_000
+
+# JSON schema for the typed Grok response. Hand-rolled with
+# additionalProperties: false so xAI's strict mode accepts it; mirrors
+# SocialBatch / TickerSentiment above.
+_GROK_RESPONSE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["tickers"],
+    "properties": {
+        "tickers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["ticker", "sentiment", "confidence",
+                             "summary", "citations"],
+                "properties": {
+                    "ticker": {"type": "string"},
+                    "sentiment": {"type": "number",
+                                   "minimum": -1.0, "maximum": 1.0},
+                    "confidence": {"type": "number",
+                                    "minimum": 0.0, "maximum": 1.0},
+                    "summary": {"type": "string", "maxLength": 240},
+                    "citations": {"type": "array",
+                                   "items": {"type": "string"}},
+                },
+            },
+        },
+    },
+}
 
 
 # --- schemas -----------------------------------------------------------
@@ -172,12 +221,24 @@ def _save_spend(now: datetime, usd: float) -> None:
 
 
 def _estimate_call_cost(usage: dict) -> float:
-    """Price one Grok call. `usage` is the response.usage dict xAI
-    returns, same shape as OpenAI's. Search fee is a flat per-call
-    adder since arm I always runs with search_parameters.mode=on."""
+    """Price one Grok call in USD. Preferred source is the API-returned
+    `cost_in_usd_ticks` which covers tokens AND tool fees in one
+    authoritative number (1 USD = 1e10 ticks). Falls back to a token+
+    search estimate from the counts if the field is absent (e.g. mock
+    runs, rollback shim, response-shape drift). Keeps the fallback
+    tolerant of both Responses-API (`input_tokens`) and legacy chat/
+    completions (`prompt_tokens`) field names."""
     try:
-        inp = int(usage.get("prompt_tokens", 0) or 0)
-        out = int(usage.get("completion_tokens", 0) or 0)
+        ticks = usage.get("cost_in_usd_ticks")
+        if ticks is not None:
+            return float(ticks) / _GROK_TICKS_PER_USD
+    except (TypeError, ValueError):
+        pass
+    try:
+        inp = int(usage.get("input_tokens",
+                            usage.get("prompt_tokens", 0)) or 0)
+        out = int(usage.get("output_tokens",
+                            usage.get("completion_tokens", 0)) or 0)
     except (TypeError, ValueError):
         inp = out = 0
     tokens_cost = (inp * _GROK_PRICE_IN_PER_M
@@ -226,12 +287,26 @@ def _grok_user(tickers: list[str], news_context: str | None) -> str:
     return body
 
 
+def _extract_output_text(body: dict) -> str | None:
+    """Walk the Responses API `output` array and return the first
+    assistant message's output_text. The array may also contain
+    reasoning items (and tool_call items when tools fire), so filter
+    by type rather than index."""
+    for item in body.get("output", []) or []:
+        if item.get("type") != "message":
+            continue
+        for c in item.get("content", []) or []:
+            if c.get("type") == "output_text" and c.get("text"):
+                return c["text"]
+    return None
+
+
 def _call_grok(tickers: list[str], news_context: str | None,
                now: datetime | None = None) -> SocialBatch | None:
-    """Grok direct — bypasses LiteLLM so we can pass xAI's native
-    `search_parameters` extension. Returns None on any error, and
-    also returns None without firing when the day's spend cap has
-    already been reached."""
+    """Grok direct via the Responses API. Bypasses LiteLLM so we can
+    pass the x_search tool and text.format json_schema in one shot.
+    Returns None on any error, and also returns None without firing
+    when the day's spend cap has already been reached."""
     s = get_settings()
     key = s.xai_api_key or os.environ.get("XAI_API_KEY")
     if not key:
@@ -243,19 +318,35 @@ def _call_grok(tickers: list[str], news_context: str | None,
             _load_spend(now), flags.SOCIAL_GROK_DAILY_CAP_USD,
         )
         return None
+    # Cap x_search cost: one internal search turn, 24h window ending
+    # now. xAI bills per X item retrieved (not per call), so letting
+    # the tool take multiple rounds is where cost compounds. The 24h
+    # window matches what the system prompt already asks the model
+    # for ("last 24 hours of posts"); passing it as a tool filter
+    # saves the model from pulling older posts the prompt would
+    # anyway discard.
+    _to_date = now.date().isoformat()
+    _from_date = (now - _timedelta(days=1)).date().isoformat()
     payload = {
         "model": _GROK_MODEL,
-        "messages": [
+        "input": [
             {"role": "system", "content": _grok_system()},
             {"role": "user", "content": _grok_user(tickers, news_context)},
         ],
-        "search_parameters": {
-            "mode": "on",
-            "sources": [{"type": "x"}],
-            "max_search_results": _GROK_MAX_X_RESULTS,
-            "return_citations": True,
+        "tools": [{
+            "type": "x_search",
+            "max_turns": _GROK_X_SEARCH_MAX_TURNS,
+            "from_date": _from_date,
+            "to_date": _to_date,
+        }],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "SocialBatch",
+                "schema": _GROK_RESPONSE_SCHEMA,
+                "strict": True,
+            },
         },
-        "response_format": {"type": "json_object"},
         "temperature": 0.1,
     }
     try:
@@ -274,7 +365,10 @@ def _call_grok(tickers: list[str], news_context: str | None,
         return None
     try:
         body = r.json()
-        content = body["choices"][0]["message"]["content"]
+        content = _extract_output_text(body)
+        if content is None:
+            logger.debug("grok response had no output_text item")
+            return None
         parsed = SocialBatch.model_validate_json(content)
     except (KeyError, ValueError, Exception) as e:  # noqa: BLE001
         logger.debug("grok response parse failed: %s", e)
