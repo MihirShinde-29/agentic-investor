@@ -1598,11 +1598,13 @@ def main() -> None:
                          "default 12); repair pass drops smallest names "
                          "past this")
     pl.add_argument("--alpaca-account", default="primary",
-                    choices=["primary", "secondary", "tertiary"],
-                    help="which paper account's creds to use; secondary/"
-                         "tertiary read ALPACA_API_KEY_B/_C. Used by "
-                         "paper-experiment to route arms to different "
-                         "accounts")
+                    choices=["primary", "secondary", "tertiary",
+                             "quaternary", "quinary", "senary",
+                             "septenary", "octonary", "nonary"],
+                    help="which paper account's creds to use. Slots "
+                         "A..I map to ALPACA_API_KEY (no suffix) and "
+                         "_B.._I. Used by paper-experiment to route "
+                         "arms to different accounts.")
 
     pa = sub.add_parser("paper-attribution",
                         help="rolling analysis across all sessions: filter "
@@ -1748,7 +1750,9 @@ def main() -> None:
                                "expose a true reset-to-$100K via API, so "
                                "post-reset equity = current equity in cash.")
     prst.add_argument("--account", default="primary",
-                      choices=["primary", "secondary", "tertiary"],
+                      choices=["primary", "secondary", "tertiary",
+                               "quaternary", "quinary", "senary",
+                               "septenary", "octonary", "nonary"],
                       help="which Alpaca paper account to flush (default primary)")
     prst.add_argument("--yes", action="store_true",
                       help="skip the interactive confirmation")
