@@ -406,6 +406,8 @@ type ExperimentStatusResp = {
   cache_counts: {
     xai_spend_usd: number;
     ensemble_spend_usd: number;
+    xai_cap_usd?: number;
+    ensemble_cap_usd?: number;
   };
 };
 type JevCacheResp = {
@@ -439,7 +441,10 @@ type PerArmPositionsResp = {
 type PositionsResp = {
   arms: {
     arm_id: string;
-    positions: { ticker: string; weight_pct: number; dollars: number }[];
+    positions: {
+      ticker: string; weight_pct: number; dollars: number;
+      unrealized_pl_pct: number;
+    }[];
   }[];
 };
 type LLMCostResp = {
@@ -463,10 +468,12 @@ type OrderAttrResp = {
 };
 type FirstTradeResp = { first_trade_ts: Record<string, string> };
 
-// Daily caps live in `src/agentic_investor/flags.py`. These literals
-// mirror the current defaults; if those change, bump these too.
-const XAI_CAP_USD = 2.0;
-const ENSEMBLE_CAP_USD = 10.0;
+// Fallbacks only - caps are served by /api/experiment/status so the
+// backend flag is the single source of truth. These values are what
+// the UI shows when the endpoint hasn't responded yet (first-paint)
+// or when an older server build omits the new field.
+const XAI_CAP_FALLBACK = 20.0;
+const ENSEMBLE_CAP_FALLBACK = 20.0;
 
 function capBar(spent: number, cap: number): { pct: number; color: string } {
   const pct = Math.max(0, Math.min(100, (spent / cap) * 100));
@@ -484,8 +491,10 @@ export function SpendCapsTile() {
   );
   const xai = data?.cache_counts?.xai_spend_usd ?? 0;
   const ens = data?.cache_counts?.ensemble_spend_usd ?? 0;
-  const xaiBar = capBar(xai, XAI_CAP_USD);
-  const ensBar = capBar(ens, ENSEMBLE_CAP_USD);
+  const xaiCap = data?.cache_counts?.xai_cap_usd ?? XAI_CAP_FALLBACK;
+  const ensCap = data?.cache_counts?.ensemble_cap_usd ?? ENSEMBLE_CAP_FALLBACK;
+  const xaiBar = capBar(xai, xaiCap);
+  const ensBar = capBar(ens, ensCap);
   return (
     <Card>
       <CardHeader className="pb-2">
@@ -495,7 +504,7 @@ export function SpendCapsTile() {
         <div>
           <div className="flex justify-between font-mono">
             <span>xAI (arm I)</span>
-            <span>${xai.toFixed(2)} / ${XAI_CAP_USD.toFixed(2)}</span>
+            <span>${xai.toFixed(2)} / ${xaiCap.toFixed(2)}</span>
           </div>
           <div className="mt-1 h-2 w-full rounded bg-slate-800">
             <div className="h-2 rounded"
@@ -506,7 +515,7 @@ export function SpendCapsTile() {
         <div>
           <div className="flex justify-between font-mono">
             <span>Ensemble (arm E)</span>
-            <span>${ens.toFixed(2)} / ${ENSEMBLE_CAP_USD.toFixed(2)}</span>
+            <span>${ens.toFixed(2)} / ${ensCap.toFixed(2)}</span>
           </div>
           <div className="mt-1 h-2 w-full rounded bg-slate-800">
             <div className="h-2 rounded"
@@ -1147,6 +1156,7 @@ async function fetchAllArmPositions(): Promise<PositionsResp> {
             ticker: p.ticker,
             dollars: p.market_value,
             weight_pct: total > 0 ? (p.market_value / total) * 100 : 0,
+            unrealized_pl_pct: p.unrealized_pl_pct,
           })),
         };
       } catch {
@@ -1191,13 +1201,42 @@ export function PositionGridTile() {
     const alpha = (0.15 + 0.65 * t).toFixed(2);
     return `rgba(56, 189, 248, ${alpha})`;
   };
+  // Dollar-weighted avg unrealized P/L% per ticker across arms holding it.
+  // Weighting by dollars (not equal-weight) means a 1% position in a flat
+  // arm doesn't drag down the color on a ticker that's 20% of another arm
+  // and up 3%.
+  const tickerPnl: Record<string, number> = {};
+  for (const t of tickers) {
+    let wSum = 0;
+    let plwSum = 0;
+    for (const a of arms) {
+      const p = a.positions.find((x) => x.ticker === t);
+      if (!p || !p.dollars) continue;
+      wSum += p.dollars;
+      plwSum += p.dollars * (p.unrealized_pl_pct ?? 0);
+    }
+    tickerPnl[t] = wSum > 0 ? plwSum / wSum : 0;
+  }
+  // Saturates at +/-2% P/L (realistic single-session range for a
+  // paper account). Below that threshold the color is a muted tint;
+  // above, full green/red. Keeps the header readable on neutral names
+  // while making outliers obvious at a glance.
+  const tickerColor = (pct: number): string => {
+    if (!isFinite(pct) || pct === 0) return "rgb(148, 163, 184)";
+    const t = Math.min(1, Math.abs(pct) / 2);
+    const alpha = (0.5 + 0.5 * t).toFixed(2);
+    return pct > 0
+      ? `rgba(52, 211, 153, ${alpha})`
+      : `rgba(248, 113, 113, ${alpha})`;
+  };
   return (
     <Card>
       <CardHeader className="pb-2">
         <CardTitle className="text-sm">
           Position grid
           <span className="ml-2 text-xs font-normal text-muted-foreground">
-            weight %, cell darker = larger position
+            weight %, cell darker = larger position; ticker tinted by
+            fleet-wide unrealized P/L
           </span>
         </CardTitle>
       </CardHeader>
@@ -1208,12 +1247,17 @@ export function PositionGridTile() {
               <th className="sticky left-0 bg-background pr-2 text-left">
                 arm
               </th>
-              {tickers.map((t) => (
-                <th key={t}
-                    className="px-1 text-center text-muted-foreground">
-                  {t}
-                </th>
-              ))}
+              {tickers.map((t) => {
+                const pl = tickerPnl[t] ?? 0;
+                const sign = pl >= 0 ? "+" : "";
+                return (
+                  <th key={t} className="px-1 text-center"
+                      style={{ color: tickerColor(pl) }}
+                      title={`${t}: ${sign}${pl.toFixed(2)}% (dollar-weighted across arms)`}>
+                    {t}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>

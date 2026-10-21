@@ -207,6 +207,69 @@ _register(
     "+ vec_news tables). Older rows are dropped from both tables in "
     "lockstep every hour.",
 )
+_register(
+    "AGENTIC_NEWS_REST_POLL_SEC", 30, "int",
+    "Interval for the REST news-bus poller that supplements the Alpaca "
+    "news websocket. Our paper account's ws tier only vends fiscal.ai; "
+    "REST serves Benzinga too, so this poller fills the gap. 0 disables.",
+)
+_register(
+    "AGENTIC_NEWS_REST_LOOKBACK_SEC", 300, "int",
+    "Each REST poll pulls news from (now - lookback) to now. Overlapping "
+    "windows let us tolerate a missed poll without losing items; dedup "
+    "on (headline, ts_published) at insert handles the overlap.",
+)
+_register(
+    "AGENTIC_NEWS_FINNHUB_POLL_SEC", 0, "int",
+    "Interval for the Finnhub /news poller - optional third source on "
+    "the bus alongside the Alpaca ws (fiscal.ai) and Alpaca REST "
+    "(Benzinga). Finnhub's `category=general` feed is a Benzinga + "
+    "SeekingAlpha + GlobeNewsWire + Reuters wire mix. In practice "
+    "the overlap with Alpaca-Benzinga is total: on 2026-10-21 every "
+    "heartbeat window reported inserted=0, 100% dedup. Default 0 "
+    "(disabled). Set to 45 (one poll every 45s, 80 req/hour, well "
+    "inside the 60 req/min free tier) to re-enable as a fallback "
+    "when Alpaca goes fully dark.",
+)
+_register(
+    "AGENTIC_NEWS_FINNHUB_LOOKBACK_SEC", 600, "int",
+    "Each Finnhub /news poll filters client-side to items from the "
+    "last N seconds. Window wider than the Alpaca poll (300s) because "
+    "Finnhub's endpoint has no server-side time filter - we always "
+    "get the full feed, then filter.",
+)
+_register(
+    "AGENTIC_NEWS_WS_STALE_WARN_SEC", 600, "int",
+    "Watchdog threshold: if the Alpaca news ws has delivered zero frames "
+    "for this many seconds, log a WARNING. 10 min default - the fiscal.ai "
+    "paper tier has gone fully silent on us before and we had no telemetry "
+    "to tell silent-ws apart from quiet-market until REST poller inserts "
+    "proved news existed. 0 disables.",
+)
+_register(
+    "AGENTIC_PRE_MARKET_PLAN_ENABLED", True, "bool_01",
+    "When '1', replaces the pre-market force-regen cadence (currently "
+    "~3 LLM calls per arm during the 30-min lead window) with exactly "
+    "two scheduled calls: 'pre-market-plan' at PLAN_LEAD_MIN before "
+    "open (ingest overnight backlog + any pre-market news, produce a "
+    "planning allocation, orders suppressed) and 'market-open' at the "
+    "first tick after clock.is_open goes True (take the plan as prior "
+    "intent + any news that arrived during the final PLAN_LEAD_MIN, "
+    "produce the day's first live allocation). All other pre-market "
+    "triggers are suppressed once today's plan has fired. Default on; "
+    "set to '0' to restore the pre-2026-10-21 behavior.",
+)
+_register(
+    "AGENTIC_PRE_MARKET_PLAN_LEAD_MIN", 10, "int",
+    "How many minutes before market open the pre-market-plan call "
+    "fires. Default 10 min = 09:20 ET. The window between the plan "
+    "and open (10 min at default) is when late-breaking pre-market "
+    "news accumulates for the market-open call's context, so the plan "
+    "benefits from most of the overnight backlog + half the pre-market "
+    "window, and the open call benefits from the plan + the final 10 "
+    "min of fresher news. Must be <= pre_market_lead_min (30 default); "
+    "if larger, the plan effectively fires at lead-window start.",
+)
 
 
 # Price-bus subscription cap ---------------------------------------------
@@ -340,13 +403,16 @@ _register(
     "risk.",
 )
 _register(
-    "AGENTIC_ENSEMBLE_DAILY_CAP_USD", 10.0, "float",
+    "AGENTIC_ENSEMBLE_DAILY_CAP_USD", 20.0, "float",
     "Hard per-UTC-day spend cap for arm E's two-model ensemble path. "
-    "Normal spend sits ~$5-7/day at 60-80 regens; the cap at $10 is "
-    "the runaway-loop stop, not a budget. On cap: the ensemble path "
+    "Normal spend sits ~$5-7/day at 60-80 regens; the cap is the "
+    "runaway-loop stop, not a budget. On cap: the ensemble path "
     "falls back to a single-model structured_complete so the arm "
     "still produces an allocation, and knob_fired "
-    "name=ensemble_daily_cap is logged. Set to 0 to disable.",
+    "name=ensemble_daily_cap is logged. Set to 0 to disable. Raised "
+    "from $10 to $20 on 2026-10-21 for symmetry with the Grok cap "
+    "bump that landed in the same turn; current spend sits at $0.75 "
+    "today so this is pure headroom, not a response to pressure.",
 )
 _register(
     "AGENTIC_PEAD_ENABLED", False, "bool_01",
@@ -407,12 +473,13 @@ _register(
     "running total is checked against this cap and the call is "
     "skipped (returning no social signal) once it would push over. "
     "Set to 0 to disable the cap entirely (dangerous - a stuck retry "
-    "loop could drain the xAI balance in a few hours). Raised from "
-    "$2.00 to $5.00 on 2026-10-20 after the grok-4-fast + max_turns=1 "
-    "cost rework landed real cost at ~$0.08/call: 25 calls burned the "
-    "$2 cap by 16:01 (5.5h into the session) and left the arm silent "
-    "for the last hour of trading. $5 covers a full ~9h active window "
-    "with a 20% buffer.",
+    "loop could drain the xAI balance in a few hours). Lived at $20 "
+    "for the one day (2026-10-21) that the fix for the x_search "
+    "burn was still being proven out; EOD numbers that day showed "
+    "real spend was $2.44 across 48 calls (max_search_results=15 "
+    "cap holds; `cost_in_usd_ticks` is present in every response so "
+    "the $1.50 fallback never fired). Reverted to $5 the same evening "
+    "- 2x headroom over observed, bites early rather than late.",
 )
 
 

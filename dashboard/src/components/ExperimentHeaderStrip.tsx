@@ -4,10 +4,12 @@ import { fetcher } from "@/lib/api";
 import type { JevLatencyResp } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-// Daily caps live in `src/agentic_investor/flags.py`. Mirror the
-// defaults; bump these if the flags change.
-const XAI_CAP_USD = 2.0;
-const ENSEMBLE_CAP_USD = 10.0;
+// First-paint fallbacks. Live caps come from /api/experiment/status
+// (xai_cap_usd / ensemble_cap_usd), served from flags.py; these only
+// show up during the initial SWR hydrate or against an older server
+// build that omits those fields.
+const XAI_CAP_FALLBACK = 20.0;
+const ENSEMBLE_CAP_FALLBACK = 20.0;
 
 type StatusResp = {
   arms: {
@@ -18,6 +20,8 @@ type StatusResp = {
   cache_counts: {
     xai_spend_usd: number;
     ensemble_spend_usd: number;
+    xai_cap_usd?: number;
+    ensemble_cap_usd?: number;
     pead_today?: number;
     correlation_today?: number;
     regime_fred_today?: number;
@@ -80,8 +84,10 @@ export function ExperimentHeaderStrip() {
 
   const xai = status?.cache_counts?.xai_spend_usd ?? 0;
   const ens = status?.cache_counts?.ensemble_spend_usd ?? 0;
-  const xaiPct = (xai / XAI_CAP_USD) * 100;
-  const ensPct = (ens / ENSEMBLE_CAP_USD) * 100;
+  const xaiCap = status?.cache_counts?.xai_cap_usd ?? XAI_CAP_FALLBACK;
+  const ensCap = status?.cache_counts?.ensemble_cap_usd ?? ENSEMBLE_CAP_FALLBACK;
+  const xaiPct = (xai / xaiCap) * 100;
+  const ensPct = (ens / ensCap) * 100;
   const capAccent = (pct: number) =>
     pct >= 95 ? "text-danger"
       : pct >= 80 ? "text-amber-300"
@@ -132,7 +138,7 @@ export function ExperimentHeaderStrip() {
         icon={DollarSign}
         label="Daily spend caps"
         value={`$${(xai + ens).toFixed(2)}`}
-        hint={`xAI $${xai.toFixed(2)}/${XAI_CAP_USD.toFixed(0)} · ens $${ens.toFixed(2)}/${ENSEMBLE_CAP_USD.toFixed(0)}`}
+        hint={`xAI $${xai.toFixed(2)}/${xaiCap.toFixed(0)} · ens $${ens.toFixed(2)}/${ensCap.toFixed(0)}`}
         accent={capAccent(worstCapPct)}
       />
       <Tile

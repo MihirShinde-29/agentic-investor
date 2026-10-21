@@ -254,6 +254,8 @@ def build_pead_block(tickers: list[str], now: datetime | None = None) -> str:
         if sig is not None:
             signals.append(sig)
     if not signals:
+        logger.info("pead_scan: tickers=%d, with_events=0 (empty block)",
+                    len(seen))
         return ""
     # Freshest first, so the strongest-decay rows surface above the fold.
     signals.sort(key=lambda s: s["days_since"])

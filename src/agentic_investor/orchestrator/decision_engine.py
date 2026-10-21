@@ -41,6 +41,17 @@ NEWS_DRIVEN_TRIGGERS: frozenset[str] = frozenset({
     "batch-window-closed",
     "cooked-news-ready",
     "materiality-bypass-fire",
+    # Two one-shots that supersede the pre-market force-regen cadence:
+    # `pre-market-plan` fires at the start of the pre-market lead window
+    # and ingests the overnight backlog into a planning allocation (not
+    # submitted; plan carries forward via the opening-intent block).
+    # `market-open` fires at the first tick after clock.is_open flips
+    # True and uses the plan + any news that landed during the pre-
+    # market lead as context for the day's first live allocation. Both
+    # are news-driven in cause (overnight headlines) so attribution
+    # treats them like batch-window-closed for the news-reactions UI.
+    "pre-market-plan",
+    "market-open",
     # `force-regen` isn't news-driven by cause, but the first-of-day
     # force-regen at market open ALWAYS has an overnight news batch
     # attached (has_news_batch=True), and the orders it produces are

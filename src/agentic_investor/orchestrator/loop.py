@@ -466,6 +466,12 @@ class LoopState:
     # to fire `cost_alert` events when spend crosses a threshold. Not
     # persisted — a fresh 1h window on restart is fine.
     cost_window: list[tuple[str, float]] = field(default_factory=list)
+    # Pre-market-plan / market-open one-shot gates. YYYY-MM-DD of the
+    # day each already fired for. Prevents the same trigger from
+    # re-firing on a mid-window restart. Checked and reset in the
+    # tick decision path.
+    pre_market_plan_fired_day: str | None = None
+    market_open_fired_day: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize for SQLite persistence."""
@@ -501,6 +507,8 @@ class LoopState:
             "promoted_at": dict(self.promoted_at),
             "promoted_at_tick": dict(self.promoted_at_tick),
             "last_news_price": dict(self.last_news_price),
+            "pre_market_plan_fired_day": self.pre_market_plan_fired_day,
+            "market_open_fired_day": self.market_open_fired_day,
         }
 
     @classmethod
@@ -550,6 +558,8 @@ class LoopState:
             last_news_price={
                 k: float(v) for k, v in (d.get("last_news_price") or {}).items()
             },
+            pre_market_plan_fired_day=d.get("pre_market_plan_fired_day"),
+            market_open_fired_day=d.get("market_open_fired_day"),
         )
 
 
@@ -2919,6 +2929,64 @@ def run_event_loop(
                 (now - last_interval_tick).total_seconds() >= cfg.interval_seconds
             )
 
+            # Pre-market plan + market-open one-shots. Fire once each per
+            # UTC day, idempotent across restarts via state fields. The
+            # plan fires `plan_lead_min` before open (default 10 min =
+            # 09:20 ET) so the final ~10 min of the pre-market window
+            # accumulates late-breaking news for the market-open call's
+            # context rather than being decisioned too early. All other
+            # pre-market triggers are suppressed once the plan has
+            # fired - the arm stays in ingest-only mode until open.
+            from agentic_investor.flags import flags as _flags
+            plan_fire = False
+            market_open_fire = False
+            today_utc = now.date().isoformat()
+            if _flags.PRE_MARKET_PLAN_ENABLED:
+                plan_lead_min = int(_flags.PRE_MARKET_PLAN_LEAD_MIN)
+                next_open_dt = _coerce_dt_utc(getattr(clock, "next_open", None))
+                seconds_to_open = (
+                    (next_open_dt - now).total_seconds()
+                    if next_open_dt is not None else None
+                )
+                plan_sub_window_active = (
+                    pre_market_this_tick
+                    and seconds_to_open is not None
+                    and 0 < seconds_to_open <= plan_lead_min * 60
+                )
+                if (plan_sub_window_active
+                        and state.pre_market_plan_fired_day != today_utc):
+                    plan_fire = True
+                    fire = True
+                    reason = "pre-market-plan"
+                    state.pre_market_plan_fired_day = today_utc
+                    if session:
+                        session.log("pre_market_plan_fire", {
+                            "day": today_utc,
+                            "plan_lead_min": plan_lead_min,
+                            "seconds_to_open": int(seconds_to_open),
+                        })
+                elif pre_market_this_tick:
+                    # Either we're inside the lead window but still
+                    # before the plan sub-window, OR plan already fired
+                    # today. Either way: ingest-only, suppress every
+                    # other trigger. decision_state keeps accumulating
+                    # the news that'll feed the market-open regen.
+                    fire = False
+                    reason = ""
+                if (clock.is_open
+                        and state.market_open_fired_day != today_utc):
+                    market_open_fire = True
+                    fire = True
+                    reason = "market-open"
+                    state.market_open_fired_day = today_utc
+                    if session:
+                        session.log("market_open_fire", {
+                            "day": today_utc,
+                            "plan_fired_today": (
+                                state.pre_market_plan_fired_day == today_utc
+                            ),
+                        })
+
             # Extra triggers layered on top of news + interval:
             # (a) price-move: any held ticker moved > threshold from baseline
             # (b) correlation-drift: pairwise correlation shifted materially
@@ -3054,8 +3122,23 @@ def run_event_loop(
                 except Exception as e:  # noqa: BLE001
                     logger.warning("technical-change check failed: %s", e)
 
+            # Pre-market ingest-only short-circuit: once today's plan
+            # has fired, suppress interval + the extra-trigger chain so
+            # the arm doesn't fire a second LLM call just because 10
+            # min elapsed. plan_fire itself still goes through below
+            # since it set fire=True above.
+            if (pre_market_this_tick
+                    and _flags.PRE_MARKET_PLAN_ENABLED
+                    and not plan_fire):
+                price_fire = False
+                corr_fire = False
+                regime_fire = False
+                force_fire = False
+                stance_fire = False
+                interval_due = False
             if (fire or price_fire or corr_fire or regime_fire
-                    or force_fire or stance_fire or interval_due):
+                    or force_fire or stance_fire or interval_due
+                    or market_open_fire):
                 if fire:
                     batch = build_batch(
                         decision_state, now,

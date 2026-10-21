@@ -60,6 +60,13 @@ _GROK_TIMEOUT_SEC = 120.0
 # on 20+ tickers in a single-batch window; the previous unbounded
 # default was pulling ~200 posts per call at ~$1.00/call.
 _GROK_X_SEARCH_MAX_TURNS = 1
+# Hard cap on posts the x_search tool retrieves per call. The $5/1k
+# post billing meant an unconstrained 24h search on 15+ tickers was
+# pulling ~300 posts/call = ~$1.50 real cost - unobservable in the
+# ledger (cost_in_usd_ticks absent) and burned $13 on 2026-10-21
+# before anyone noticed. 15 is enough for a top-of-day sentiment
+# read; the model will cite the strongest 3 per ticker anyway.
+_GROK_X_SEARCH_MAX_RESULTS = 15
 _TRENDS_TIMEFRAME = "now 7-d"
 _TRENDS_RETRIES = 2
 _CACHE_TTL_MIN = 15
@@ -71,10 +78,15 @@ _RENDER_CAP = 12
 # docs.x.ai/developers/models/grok-4-fast when migrating again.
 _GROK_PRICE_IN_PER_M = 0.20
 _GROK_PRICE_OUT_PER_M = 0.50
-# Conservative per-call fallback for the x_search tool fee when the
-# response omits cost accounting. Priced at ~40 posts * $5/1k = $0.20
-# to match a max_turns=1 call's typical fetch volume.
-_GROK_PRICE_SEARCH_PER_CALL = 0.20
+# Per-call fallback for the x_search tool fee when the response omits
+# cost accounting. $0.20 was the original estimate (40 posts * $5/1k)
+# but the 2026-10-21 reconciliation vs. the xAI billing dashboard
+# showed real fetch volume averaged ~300 posts/call at the 24h/no-cap
+# config, so the actual cost was ~$1.50/call and the daily cap was
+# never biting. With max_results=15 the realistic cost drops back to
+# $0.075/call, but we keep the fallback pessimistic so the cap bites
+# early rather than late when cost_in_usd_ticks still can't be read.
+_GROK_PRICE_SEARCH_PER_CALL = 1.50
 
 # `cost_in_usd_ticks` is scaled by 10^10 - 1 USD = 10,000,000,000 ticks
 # per docs.x.ai/developers/cost-tracking. Divide the field value by
@@ -325,8 +337,12 @@ def _call_grok(tickers: list[str], news_context: str | None,
     # for ("last 24 hours of posts"); passing it as a tool filter
     # saves the model from pulling older posts the prompt would
     # anyway discard.
+    # Same-day window: the x_search date filter is day-granular, so a
+    # 24h window on an intraday regen is really "yesterday + today"
+    # which drags in stale overnight chatter. Today-only still covers
+    # pre-market via the morning hours and is half the search surface.
     _to_date = now.date().isoformat()
-    _from_date = (now - _timedelta(days=1)).date().isoformat()
+    _from_date = now.date().isoformat()
     payload = {
         "model": _GROK_MODEL,
         "input": [
@@ -336,6 +352,7 @@ def _call_grok(tickers: list[str], news_context: str | None,
         "tools": [{
             "type": "x_search",
             "max_turns": _GROK_X_SEARCH_MAX_TURNS,
+            "max_search_results": _GROK_X_SEARCH_MAX_RESULTS,
             "from_date": _from_date,
             "to_date": _to_date,
         }],

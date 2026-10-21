@@ -154,12 +154,69 @@ function CompareTooltip({ active, payload, label }: {
   );
 }
 
+type PerArmSortKey =
+  | "arm_id" | "equity" | "delta_dollars" | "delta_pct" | "delta_vs_spy"
+  | "cash_pct" | "positions_count" | "n_orders" | "turnover"
+  | "regen_cost_last5_avg" | "cache_hit_pct";
+
 function PerArmSummaryCard({
   summary, spyPct,
 }: {
   summary: CompareSummaryResp | undefined;
   spyPct: number | null;
 }) {
+  // Click a header to sort by that column: first click descending,
+  // second click ascending, third click same column keeps the toggle.
+  // Default: equity descending, so the top row is the leading arm.
+  const [sortKey, setSortKey] = useState<PerArmSortKey>("equity");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const toggleSort = (k: PerArmSortKey) => {
+    if (k === sortKey) setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    else { setSortKey(k); setSortDir("desc"); }
+  };
+  const getSortVal = (row: typeof summary extends { arms: infer A } ? A : never[number],
+                      key: PerArmSortKey): number | string | undefined => {
+    const r = row as Record<string, unknown>;
+    if (key === "delta_vs_spy") {
+      const dp = r.delta_pct as number | undefined;
+      return dp === undefined || spyPct === null ? undefined : dp - spyPct;
+    }
+    return r[key] as number | string | undefined;
+  };
+  const rows = [...(summary?.arms ?? [])];
+  rows.sort((a, b) => {
+    const av = getSortVal(a as never, sortKey);
+    const bv = getSortVal(b as never, sortKey);
+    // Push undefineds to the bottom regardless of direction - leading
+    // dashes above sorted numbers would be misleading.
+    if (av === undefined && bv === undefined) return 0;
+    if (av === undefined) return 1;
+    if (bv === undefined) return -1;
+    if (typeof av === "number" && typeof bv === "number") {
+      return sortDir === "desc" ? bv - av : av - bv;
+    }
+    const as = String(av), bs = String(bv);
+    return sortDir === "desc" ? bs.localeCompare(as) : as.localeCompare(bs);
+  });
+  const Header = ({ k, label, align, title }: {
+    k: PerArmSortKey; label: string; align: "left" | "right"; title?: string;
+  }) => {
+    const active = sortKey === k;
+    const arrow = !active ? "" : sortDir === "desc" ? " ▼" : " ▲";
+    return (
+      <th
+        className={cn(
+          "cursor-pointer select-none py-2 hover:text-foreground",
+          align === "left" ? "text-left" : "text-right",
+          active ? "text-foreground" : "",
+        )}
+        onClick={() => toggleSort(k)}
+        title={title}
+      >
+        {label}{arrow}
+      </th>
+    );
+  };
   return (
     <Card>
       <CardHeader>
@@ -170,38 +227,46 @@ function PerArmSummaryCard({
           <table className="w-full text-sm [&_th]:px-3 [&_th]:whitespace-nowrap [&_td]:px-3 [&_th:first-child]:pl-0 [&_td:first-child]:pl-0 [&_th:last-child]:pr-0 [&_td:last-child]:pr-0">
             <thead className="text-xs uppercase text-muted-foreground">
               <tr className="border-b border-border/60">
-                <th className="py-2 text-left">arm</th>
-                <th className="py-2 text-right">equity</th>
-                <th className="py-2 text-right">Δ $</th>
-                <th className="py-2 text-right">Δ %</th>
-                <th className="py-2 text-right" title={
-                  spyPct !== null
+                <Header k="arm_id" label="arm" align="left" />
+                <Header k="equity" label="equity" align="right" />
+                <Header k="delta_dollars" label="Δ $" align="right" />
+                <Header k="delta_pct" label="Δ %" align="right" />
+                <Header
+                  k="delta_vs_spy" label="Δ vs SPY" align="right"
+                  title={spyPct !== null
                     ? `SPY today: ${spyPct >= 0 ? "+" : ""}${spyPct.toFixed(3)}%`
-                    : "SPY benchmark pending"
-                }>Δ vs SPY</th>
-                <th className="py-2 text-right">cash %</th>
-                <th className="py-2 text-right">pos</th>
-                <th className="py-2 text-right">orders</th>
-                <th className="py-2 text-right">turnover $</th>
-                <th className="py-2 text-right">regen $ (5-avg)</th>
-                <th className="py-2 text-right">cache %</th>
+                    : "SPY benchmark pending"}
+                />
+                <Header k="cash_pct" label="cash %" align="right" />
+                <Header k="positions_count" label="pos" align="right" />
+                <Header k="n_orders" label="orders" align="right" />
+                <Header k="turnover" label="turnover $" align="right" />
+                <Header k="regen_cost_last5_avg" label="regen $ (5-avg)" align="right" />
+                <Header k="cache_hit_pct" label="cache %" align="right" />
                 <th className="py-2 text-left">held</th>
               </tr>
             </thead>
             <tbody>
-              {(summary?.arms ?? []).map((row, i) => {
+              {rows.map((row) => {
                 const dPos = row.delta_dollars !== undefined && row.delta_dollars >= 0;
                 const lbl = armLabel(row.arm_id);
+                // Color-dot indexed by arm letter (A=0, B=1, ...) so
+                // the dot stays bound to the arm regardless of sort
+                // position. Before sort was wired, `i` from map was
+                // the arm position too; after sort, we need the
+                // canonical arm index.
+                const armIdx = row.arm_id.charCodeAt(0)
+                  - "A".charCodeAt(0);
                 return (
                   <tr key={row.arm_id} className="border-b border-border/40">
                     <td className="py-2 font-medium" title={lbl.label}>
                       <div className="flex items-center gap-2">
                         <span
                           className="inline-block size-2 rounded-full"
-                          style={{ backgroundColor: ARM_COLORS[i % ARM_COLORS.length] }}
+                          style={{ backgroundColor: ARM_COLORS[armIdx % ARM_COLORS.length] }}
                         />
                         <span>{row.arm_id}</span>
-                        <span className="text-[11px] font-normal text-muted-foreground">
+                        <span className="whitespace-nowrap text-[11px] font-normal text-muted-foreground">
                           {lbl.feature}
                         </span>
                       </div>

@@ -389,6 +389,8 @@ def create_app(
         from datetime import UTC as _UTC
         from datetime import date as _date
         from datetime import datetime as _dt
+
+        from agentic_investor.flags import flags
         exp = app.state.experiment
         if exp is None:
             return {"mode": "single",
@@ -450,6 +452,12 @@ def create_app(
                     f".cache/social/xai_spend_{today}.json"),
                 "ensemble_spend_usd": _read_spend_ledger(
                     f".cache/ensemble/arm_e_spend_{today}.json"),
+                # Cap values live in flags.py; serve them alongside the
+                # spend so the frontend doesn't have to mirror them in
+                # a second place. Change the backend flag, dashboard
+                # follows on next poll (15s).
+                "xai_cap_usd": float(flags.SOCIAL_GROK_DAILY_CAP_USD),
+                "ensemble_cap_usd": float(flags.ENSEMBLE_DAILY_CAP_USD),
             },
         }
 

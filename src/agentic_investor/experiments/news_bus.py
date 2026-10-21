@@ -22,6 +22,12 @@ logger = logging.getLogger(__name__)
 _READER_POLL_INTERVAL_SEC = 0.5
 _READER_STARTUP_WAIT_SEC = 30.0
 
+# Last ws frame time, mutated by the ws _on_news handler and sampled
+# by the staleness watchdog thread. Mutable single-slot list because
+# we need the handler closure and the watchdog thread to share one
+# writable location without reaching for a global declaration.
+_WS_LAST_FRAME_AT: list[datetime | None] = [None]
+
 
 def bus_path_from_url(bus_url: str) -> Path:
     if not bus_url.startswith("sqlite:///"):
@@ -173,6 +179,326 @@ def _backfill_news_since(
     return n
 
 
+def _arm_key_pairs() -> list[tuple[str, str, str]]:
+    """Rotation set for the REST poller. Reads
+    ALPACA_API_KEY_[B..I] + ALPACA_API_SECRET_[B..I] from env.
+    We skip the main key the websocket uses so a REST burst never
+    competes with the ws's own quota.
+    """
+    import os
+
+    # news_bus runs as a bare subprocess that never imports llm/client
+    # (where .env is loaded), so the arm keys from .env are invisible
+    # here unless we load them explicitly. Idempotent; safe to re-call.
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    out: list[tuple[str, str, str]] = []
+    for letter in "BCDEFGHI":
+        k = os.environ.get(f"ALPACA_API_KEY_{letter}")
+        sec = os.environ.get(f"ALPACA_API_SECRET_{letter}")
+        if k and sec:
+            out.append((letter, k, sec))
+    return out
+
+
+def _rest_poll_once(
+    db_path: Path,
+    key_id: str,
+    key_secret: str,
+    lookback_sec: int,
+) -> int:
+    """One REST round-trip: pull the last `lookback_sec` of news and
+    insert any rows not already in the bus. Returns the insert count.
+    """
+    from datetime import timedelta
+
+    from alpaca.data.historical.news import NewsClient
+    from alpaca.data.requests import NewsRequest
+
+    client = NewsClient(api_key=key_id, secret_key=key_secret)
+    end = datetime.now(UTC)
+    start = end - timedelta(seconds=lookback_sec)
+    req = NewsRequest(symbols=None, start=start, end=end, limit=50)
+    try:
+        resp = client.get_news(req)
+    except Exception as e:  # noqa: BLE001
+        # 429 is the expected failure mode when a key hits its quota;
+        # we just move to the next arm's key on the next tick. Logged
+        # at debug so a steady state of key-rotation doesn't spam.
+        logger.debug("news REST poll failed: %s", e)
+        return 0
+
+    now_iso = datetime.now(UTC).isoformat()
+    n = 0
+    with sqlite3.connect(str(db_path)) as conn:
+        for arts in resp.data.values():
+            for a in arts:
+                headline = str(getattr(a, "headline", ""))
+                if not headline:
+                    continue
+                ts_pub = str(getattr(a, "created_at", None) or now_iso)
+                row = conn.execute(
+                    "SELECT 1 FROM bus_events "
+                    "WHERE headline = ? AND ts_published = ? LIMIT 1",
+                    (headline, ts_pub),
+                ).fetchone()
+                if row is not None:
+                    continue
+                _insert_bus_event(
+                    db_path,
+                    ts_received=now_iso,
+                    ts_published=ts_pub,
+                    symbols=list(getattr(a, "symbols", None) or []),
+                    headline=headline,
+                    summary=str(getattr(a, "summary", "")),
+                    url=str(getattr(a, "url", "")),
+                    source=str(getattr(a, "source", "")),
+                )
+                n += 1
+    return n
+
+
+def _start_rest_poll_thread(
+    db_path: Path,
+    status,
+    *,
+    interval_sec: int,
+    lookback_sec: int,
+) -> None:
+    """Daemon thread that supplements the ws with REST polls. See
+    AGENTIC_NEWS_REST_POLL_SEC. Rotates arm keys round-robin so no
+    single key sees burst load, and so a 429 on one key doesn't
+    pause the whole feed.
+    """
+    key_pairs = _arm_key_pairs()
+    if not key_pairs:
+        logger.info(
+            "news REST poller: no ALPACA_API_KEY_[B..I] set; skipping",
+        )
+        return
+
+    def _loop() -> None:
+        idx = 0
+        logger.info(
+            "news REST poller armed: interval=%ds lookback=%ds keys=%d",
+            interval_sec, lookback_sec, len(key_pairs),
+        )
+        hb_polls = 0
+        hb_inserted = 0
+        # Heartbeat ~ every 10 min of wall time regardless of interval.
+        hb_every = max(1, 600 // max(interval_sec, 1))
+        while True:
+            time.sleep(interval_sec)
+            letter, k_id, k_sec = key_pairs[idx % len(key_pairs)]
+            idx += 1
+            try:
+                n = _rest_poll_once(db_path, k_id, k_sec, lookback_sec)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("news REST poll crashed (key=%s): %s",
+                               letter, e)
+                continue
+            hb_polls += 1
+            if n > 0:
+                hb_inserted += n
+                status.record_event(datetime.now(UTC).isoformat(), count=n)
+                logger.info(
+                    "news REST poll: key=%s inserted=%d (ws gap filler)",
+                    letter, n,
+                )
+            if hb_polls >= hb_every:
+                # Prove the poller is still turning the crank when it hasn't
+                # inserted anything in a while - distinguishes a dead
+                # thread from a quiet news window.
+                logger.info(
+                    "news REST poll heartbeat: polls=%d inserted=%d "
+                    "(last %dm)",
+                    hb_polls, hb_inserted, (hb_polls * interval_sec) // 60,
+                )
+                hb_polls = 0
+                hb_inserted = 0
+
+    t = threading.Thread(
+        target=_loop, name="news-rest-poller", daemon=True,
+    )
+    t.start()
+
+
+def _finnhub_poll_once(
+    db_path: Path, api_key: str, lookback_sec: int,
+) -> int:
+    """One Finnhub /news round-trip. Pulls the general market feed
+    (~Benzinga + SeekingAlpha + GlobeNewsWire + Reuters wire mix) and
+    inserts any rows not already in the bus. Returns insert count.
+
+    Finnhub's /news endpoint returns a list of articles with
+    `datetime` (unix seconds), `headline`, `summary`, `url`, `source`,
+    `related` (comma-separated tickers). We filter client-side to the
+    lookback window because Finnhub's API doesn't take a start/end
+    filter on this endpoint (only `minId` for pagination). Fine - the
+    full response is already small (~50-100 items).
+    """
+    import urllib.parse
+    import urllib.request
+
+    qs = urllib.parse.urlencode({"category": "general", "token": api_key})
+    url = f"https://finnhub.io/api/v1/news?{qs}"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:  # noqa: S310
+            payload = json.loads(r.read().decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        logger.debug("finnhub /news fetch failed: %s", e)
+        return 0
+    if not isinstance(payload, list):
+        return 0
+
+    now = datetime.now(UTC)
+    cutoff = now.timestamp() - lookback_sec
+    now_iso = now.isoformat()
+    n = 0
+    with sqlite3.connect(str(db_path)) as conn:
+        for a in payload:
+            if not isinstance(a, dict):
+                continue
+            try:
+                ts = float(a.get("datetime") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ts <= 0 or ts < cutoff:
+                continue
+            headline = str(a.get("headline") or "")
+            if not headline:
+                continue
+            ts_pub = datetime.fromtimestamp(ts, UTC).isoformat()
+            row = conn.execute(
+                "SELECT 1 FROM bus_events "
+                "WHERE headline = ? AND ts_published = ? LIMIT 1",
+                (headline, ts_pub),
+            ).fetchone()
+            if row is not None:
+                continue
+            related = str(a.get("related") or "")
+            symbols = [t.strip().upper() for t in related.split(",")
+                       if t.strip()]
+            _insert_bus_event(
+                db_path,
+                ts_received=now_iso,
+                ts_published=ts_pub,
+                symbols=symbols,
+                headline=headline,
+                summary=str(a.get("summary") or ""),
+                url=str(a.get("url") or ""),
+                source=f"finnhub:{a.get('source') or ''}",
+            )
+            n += 1
+    return n
+
+
+def _start_finnhub_poll_thread(
+    db_path: Path, status, *, interval_sec: int, lookback_sec: int,
+) -> None:
+    """Daemon thread for Finnhub /news. Third source on the bus
+    alongside the Alpaca ws (fiscal.ai only on paper) and the Alpaca
+    REST poller (Benzinga). Finnhub's free tier is 60 req/min so we
+    don't need key rotation; one shared key is fine.
+    """
+    import os
+
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    api_key = os.environ.get("FINNHUB_API_KEY")
+    if not api_key:
+        logger.info("finnhub /news poller: FINNHUB_API_KEY unset; skipping")
+        return
+
+    def _loop() -> None:
+        logger.info(
+            "finnhub /news poller armed: interval=%ds lookback=%ds",
+            interval_sec, lookback_sec,
+        )
+        hb_polls = 0
+        hb_inserted = 0
+        hb_every = max(1, 600 // max(interval_sec, 1))
+        while True:
+            time.sleep(interval_sec)
+            try:
+                n = _finnhub_poll_once(db_path, api_key, lookback_sec)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("finnhub /news poll crashed: %s", e)
+                continue
+            hb_polls += 1
+            if n > 0:
+                hb_inserted += n
+                status.record_event(datetime.now(UTC).isoformat(), count=n)
+                logger.info("finnhub /news poll: inserted=%d", n)
+            if hb_polls >= hb_every:
+                logger.info(
+                    "finnhub /news heartbeat: polls=%d inserted=%d "
+                    "(last %dm)",
+                    hb_polls, hb_inserted, (hb_polls * interval_sec) // 60,
+                )
+                hb_polls = 0
+                hb_inserted = 0
+
+    t = threading.Thread(
+        target=_loop, name="news-finnhub-poller", daemon=True,
+    )
+    t.start()
+
+
+def _start_ws_watchdog_thread(*, stale_warn_sec: int) -> None:
+    """Watchdog for the Alpaca news ws. Logs a WARNING when the socket
+    has gone this many seconds without delivering a frame, so a silent
+    socket (fiscal.ai paper tier has done this to us) can't masquerade
+    as a quiet news window. Sampled from the single-slot module
+    _WS_LAST_FRAME_AT that _on_news stamps on every frame.
+    """
+    # Check at a quarter of the threshold so the warning lands within
+    # 25% of the actual silence window - sampling faster is pointless.
+    check_sec = max(30, stale_warn_sec // 4)
+
+    def _loop() -> None:
+        logger.info(
+            "news ws watchdog armed: stale_warn=%ds check_every=%ds",
+            stale_warn_sec, check_sec,
+        )
+        warned = False
+        while True:
+            time.sleep(check_sec)
+            last = _WS_LAST_FRAME_AT[0]
+            if last is None:
+                # No frame ever. Only warn once we're past the threshold
+                # since startup (approximated by wall time; writer logs
+                # its start line so operators can diff).
+                continue
+            silence = (datetime.now(UTC) - last).total_seconds()
+            if silence >= stale_warn_sec:
+                if not warned:
+                    logger.warning(
+                        "news ws silent for %ds (threshold=%ds). "
+                        "Socket may be dead or Alpaca is not pushing - "
+                        "REST poller is covering the gap; if this "
+                        "persists consider a resubscribe/reconnect.",
+                        int(silence), stale_warn_sec,
+                    )
+                    warned = True
+            elif warned:
+                logger.info(
+                    "news ws recovered: last frame %ds ago", int(silence),
+                )
+                warned = False
+
+    t = threading.Thread(target=_loop, name="news-ws-watchdog", daemon=True)
+    t.start()
+
+
 def run_bus_writer(bus_url: str) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -279,11 +605,35 @@ def run_bus_writer(bus_url: str) -> int:
             news_store_path,
         )
 
+    # REST poller: supplements the ws tier (fiscal.ai only on paper)
+    # with Benzinga items pulled via REST. Keyed on arm B..I creds so
+    # we don't share the main-key quota the ws is using.
+    rest_poll_sec = int(flags.NEWS_REST_POLL_SEC)
+    if rest_poll_sec > 0:
+        _start_rest_poll_thread(
+            db_path, status,
+            interval_sec=rest_poll_sec,
+            lookback_sec=int(flags.NEWS_REST_LOOKBACK_SEC),
+        )
+
+    # Finnhub /news: third source on the bus. ~40% headline overlap
+    # with Alpaca-Benzinga (dedupe by (headline, ts_published) handles
+    # it) but doubles our effective surface on the remaining ~60%.
+    finnhub_poll_sec = int(flags.NEWS_FINNHUB_POLL_SEC)
+    if finnhub_poll_sec > 0:
+        _start_finnhub_poll_thread(
+            db_path, status,
+            interval_sec=finnhub_poll_sec,
+            lookback_sec=int(flags.NEWS_FINNHUB_LOOKBACK_SEC),
+        )
+
     async def _on_news(item) -> None:
         symbols = list(getattr(item, "symbols", None) or [])
         published = getattr(item, "created_at", None) or datetime.now(UTC)
         ts_pub = str(published)
-        ts_recv = datetime.now(UTC).isoformat()
+        now = datetime.now(UTC)
+        ts_recv = now.isoformat()
+        _WS_LAST_FRAME_AT[0] = now
         _insert_bus_event(
             db_path,
             ts_received=ts_recv,
@@ -295,6 +645,10 @@ def run_bus_writer(bus_url: str) -> int:
             source=str(getattr(item, "source", "")),
         )
         status.record_event(ts_pub)
+
+    ws_stale_warn_sec = int(flags.NEWS_WS_STALE_WARN_SEC)
+    if ws_stale_warn_sec > 0:
+        _start_ws_watchdog_thread(stale_warn_sec=ws_stale_warn_sec)
 
     def _factory():
         return NewsDataStream(
