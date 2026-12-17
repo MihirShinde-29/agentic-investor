@@ -612,17 +612,19 @@ def create_app(
         limit: int = 30,
         scan_limit: int = 500,
         only_matched: bool = True,
+        window_sec: int = 300,
     ) -> dict:
         """For each recent news event, show which arms fired a regen
-        within a short window after it.
+        within a lookahead window after it.
 
         All arms share the same news bus so news_received events are
         identical across arm logs. We pick arm A's log as the canonical
         news list, then correlate each news_ts against per-arm regen_done
-        events in a fixed lookahead window. Not a causal claim - a regen
-        firing within 5 min of a news event might be triggered by other
-        news / price / interval - but a useful "reactivity" signal for
-        A/B comparison at a glance.
+        events. Not a causal claim - a regen firing shortly after a news
+        event might be triggered by other news / price / interval - but a
+        useful "reactivity" signal for A/B comparison at a glance. The
+        `window_sec` query param lets the caller choose how loose the
+        correlation is (default 5 min; pass 86400 for a full day).
         """
         exp = app.state.experiment
         if exp is None:
@@ -631,7 +633,7 @@ def create_app(
             )
         from datetime import datetime as _dt
 
-        WINDOW_SEC = 300
+        WINDOW_SEC = max(1, int(window_sec))
 
         def _parse_ts(s: str) -> _dt | None:
             try:
@@ -814,8 +816,72 @@ def create_app(
         # log, so a fresh limit=20 window can push out a matched news
         # from 3 min ago that has an arm reaction).
         news = news[-scan_limit:]
+
+        # Pre-pass: pick each burst's nearest matching news event. With
+        # a 5 min window a burst rarely has more than one candidate, so
+        # "first news wins" was fine. With a full-day window every
+        # morning headline is a candidate for every afternoon burst and
+        # the earliest one claimed them all, leaving matches only in
+        # the first hour of the day. News is walked chronologically and
+        # the assignment overwritten on every match, so the last write
+        # is the nearest news.
+        HOT_LOOKBACK_SEC = 90.0
+        nearest_news_idx: dict[str, dict[tuple[int, float], int]] = {
+            a.arm_id: {} for a in exp.arms
+        }
+        for pre_n_idx, pre_n in enumerate(news):
+            pre_n_ts = _parse_ts(pre_n.get("ts", ""))
+            if pre_n_ts is None:
+                continue
+            pre_news_ticker = (pre_n.get("ticker") or "").upper() or None
+            pre_is_macro = (
+                pre_news_ticker in macro_news_tickers if pre_news_ticker else False
+            )
+            for pre_arm in exp.arms:
+                pre_arm_hots = per_arm_hot_signals.get(pre_arm.arm_id, [])
+                for pre_burst in per_arm_bursts.get(pre_arm.arm_id, []):
+                    pre_b_ts = pre_burst["attribution_ts"]
+                    pre_delta = (pre_b_ts - pre_n_ts).total_seconds()
+                    if pre_delta < 0 or pre_delta > WINDOW_SEC:
+                        continue
+                    if pre_burst["trigger"] not in news_driven_triggers:
+                        continue
+                    pre_order_tickers = {
+                        (o.get("ticker") or "").upper()
+                        for o in pre_burst["orders"]
+                    }
+                    pre_matches = bool(
+                        pre_news_ticker
+                        and pre_news_ticker in pre_order_tickers
+                    )
+                    if not pre_matches and pre_news_ticker:
+                        for ph_ts, ph in pre_arm_hots:
+                            pre_gap = (pre_b_ts - ph_ts).total_seconds()
+                            if pre_gap < 0 or pre_gap > HOT_LOOKBACK_SEC:
+                                continue
+                            if (
+                                (ph.get("ticker") or "").upper()
+                                == pre_news_ticker
+                            ):
+                                pre_matches = True
+                                break
+                    if not pre_matches and pre_is_macro:
+                        pre_matches = True
+                    if (
+                        not pre_matches
+                        and pre_news_ticker
+                        and pre_news_ticker in pre_burst["trigger_tickers"]
+                    ):
+                        pre_matches = True
+                    if not pre_matches:
+                        continue
+                    pre_burst_key = (
+                        pre_burst["rec_id"], pre_b_ts.timestamp(),
+                    )
+                    nearest_news_idx[pre_arm.arm_id][pre_burst_key] = pre_n_idx
+
         reactions: list[dict] = []
-        for n in news:
+        for current_n_idx, n in enumerate(news):
             n_ts = _parse_ts(n.get("ts", ""))
             if n_ts is None:
                 continue
@@ -832,7 +898,6 @@ def create_app(
                 # B lists N.ticker. On match, all orders in B are
                 # shown so rotations count as reactions, not just the
                 # ticker-matching leg.
-                HOT_LOOKBACK_SEC = 90.0
                 matching_orders: list[dict] = []
                 matched_regen: dict | None = None
                 arm_hots = per_arm_hot_signals.get(arm.arm_id, [])
@@ -874,11 +939,12 @@ def create_app(
                     if not matches:
                         continue
                     burst_key = (rec_id, b_ts.timestamp())
-                    if burst_key in claimed_bursts[arm.arm_id]:
-                        # This burst has already been attributed to an
-                        # earlier news event - don't duplicate it under
-                        # every nearby SPY/QQQ macro row. First
-                        # matching news wins.
+                    # Nearest-news gating: only emit this (burst, news)
+                    # pair if the pre-pass picked `current_n_idx` as the
+                    # burst's nearest matching news. Replaces the old
+                    # "first news wins" rule, which collapsed every
+                    # burst onto the earliest news in a wide window.
+                    if nearest_news_idx[arm.arm_id].get(burst_key) != current_n_idx:
                         continue
                     matching_orders = candidate_orders
                     rec_meta = per_arm_rec_meta[arm.arm_id].get(rec_id) or {}
@@ -1272,6 +1338,147 @@ def create_app(
             out.append({"arm_id": arm_id, "positions": positions})
         return {"arms": out}
 
+    # Pricing per 1M tokens (prompt, completion, cached-prompt). Public
+    # list prices as of 2026-01; approximate but close enough for a
+    # header-badge "today total" readout. xAI runs through its own
+    # ledger (cost_in_usd_ticks) so it isn't modeled here.
+    _MODEL_PRICING: dict[str, tuple[str, float, float, float]] = {
+        # (provider, prompt_$/MTok, completion_$/MTok, cached_$/MTok)
+        "gpt-4o-mini":   ("openai", 0.15, 0.60, 0.075),
+        "gpt-4o":        ("openai", 2.50, 10.00, 1.25),
+        "gpt-4.1-mini":  ("openai", 0.40, 1.60, 0.10),
+        "gpt-4.1":       ("openai", 2.00, 8.00, 0.50),
+        "claude-haiku-5-5": ("anthropic", 0.80, 4.00, 0.08),
+        "claude-haiku-4-5": ("anthropic", 0.80, 4.00, 0.08),
+        "claude-haiku-3-5": ("anthropic", 0.80, 4.00, 0.08),
+        "claude-sonnet-5-5": ("anthropic", 3.00, 15.00, 0.30),
+        "claude-opus-5-5":   ("anthropic", 15.00, 75.00, 1.50),
+    }
+
+    def _price_for_model(model: str) -> tuple[str, float, float, float] | None:
+        """Resolve a logged model string to (provider, prices). Match
+        on prefix so dated variants (claude-haiku-5-5-20260110) still
+        map to the base entry; unknown models return None so they
+        don't inflate totals under a bad guess."""
+        m = (model or "").lower()
+        if not m:
+            return None
+        for key, p in _MODEL_PRICING.items():
+            if m == key or m.startswith(key):
+                return p
+        # Family-prefix fallback for models not listed above.
+        if m.startswith("gpt-"):
+            return ("openai", 0.15, 0.60, 0.075)
+        if m.startswith("claude-haiku"):
+            return ("anthropic", 0.80, 4.00, 0.08)
+        if m.startswith("claude-sonnet"):
+            return ("anthropic", 3.00, 15.00, 0.30)
+        if m.startswith("claude-opus"):
+            return ("anthropic", 15.00, 75.00, 1.50)
+        return None
+
+    @app.get("/api/experiment/llm-cost/providers")
+    def experiment_llm_cost_providers() -> dict:
+        """Aggregate LLM spend today split by provider.
+
+        Scans today's `llm_call` log lines for (model, prompt_tokens,
+        completion_tokens, cached_tokens) and applies the pricing map
+        above. xAI/Grok comes from its own dedicated spend ledger
+        (`.cache/social/xai_spend_<day>.json`) which uses the real
+        cost_in_usd_ticks field, not an estimate.
+
+        Rendered in the Compare chart header as a running total so
+        the operator can see today's burn without opening /costs.
+        """
+        import re as _re
+        from datetime import date as _date
+
+        day = _date.today().isoformat()
+        log_path = (Path(__file__).resolve().parents[3]
+                    / "out" / "logs" / "experiment.out")
+        totals: dict[str, dict[str, float | int]] = {
+            "openai":    {"calls": 0, "cost_usd": 0.0,
+                          "prompt_tokens": 0, "completion_tokens": 0},
+            "anthropic": {"calls": 0, "cost_usd": 0.0,
+                          "prompt_tokens": 0, "completion_tokens": 0},
+            "xai":       {"calls": 0, "cost_usd": 0.0,
+                          "prompt_tokens": 0, "completion_tokens": 0},
+        }
+        rx = _re.compile(
+            r"\[llm_call\].*?model=(\S+).*?"
+            r"prompt_tokens=(\d+).*?"
+            r"completion_tokens=(\d+).*?"
+            r"cached_tokens=(\d+)"
+        )
+        if log_path.exists():
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if day not in line or "llm_call" not in line:
+                            continue
+                        m = rx.search(line)
+                        if not m:
+                            continue
+                        model, pt, ct, cached = m.groups()
+                        price = _price_for_model(model)
+                        if price is None:
+                            continue
+                        provider, p_in, p_out, p_cache = price
+                        pt_i = int(pt)
+                        ct_i = int(ct)
+                        cached_i = int(cached)
+                        uncached = max(pt_i - cached_i, 0)
+                        cost = (
+                            uncached * p_in / 1_000_000
+                            + cached_i * p_cache / 1_000_000
+                            + ct_i * p_out / 1_000_000
+                        )
+                        bucket = totals[provider]
+                        bucket["calls"] = int(bucket["calls"]) + 1
+                        bucket["cost_usd"] = (
+                            float(bucket["cost_usd"]) + cost
+                        )
+                        bucket["prompt_tokens"] = (
+                            int(bucket["prompt_tokens"]) + pt_i
+                        )
+                        bucket["completion_tokens"] = (
+                            int(bucket["completion_tokens"]) + ct_i
+                        )
+            except OSError:
+                pass
+
+        # xAI from its dedicated ledger (real cost_in_usd_ticks, not
+        # an estimate - we don't apply the pricing map).
+        try:
+            root = Path(__file__).resolve().parents[3]
+            ledger = root / ".cache" / "social" / f"xai_spend_{day}.json"
+            if ledger.exists():
+                import json as _json
+                with ledger.open(encoding="utf-8") as f:
+                    data = _json.load(f)
+                # Ledger schema: {"usd": <float>, "updated_at": iso};
+                # calls count isn't tracked in this file - leave at 0.
+                totals["xai"]["cost_usd"] = float(
+                    data.get("usd", 0.0) or 0.0,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+        total_usd = sum(float(t["cost_usd"]) for t in totals.values())
+        return {
+            "date": day,
+            "providers": {
+                k: {
+                    "calls": int(v["calls"]),
+                    "cost_usd": round(float(v["cost_usd"]), 4),
+                    "prompt_tokens": int(v["prompt_tokens"]),
+                    "completion_tokens": int(v["completion_tokens"]),
+                }
+                for k, v in totals.items()
+            },
+            "total_usd": round(total_usd, 4),
+        }
+
     @app.get("/api/experiment/llm-cost")
     def experiment_llm_cost() -> dict:
         """Per-arm cost rollup from `tick_cost` events today.
@@ -1594,18 +1801,95 @@ def create_app(
         return {"date": day, "arms": sorted(latest.values(),
                                             key=lambda a: a["arm"])}
 
+    # Module-level cache keyed by (symbol, period). Protects yfinance
+    # from the dashboard's 30s SWR polls across 9 arms worth of shared
+    # Yahoo quota. TTL is short so the line stays live; stale-OK
+    # fallback keeps the SPY line visible across the ~5-15min 429
+    # cooldown windows yfinance hits during busy sessions. Also used
+    # for the longer-period request shapes (3d/1w/...) that the price
+    # bus doesn't retain enough history to cover.
+    _BENCHMARK_FRESH_TTL_SEC = 60.0
+    _BENCHMARK_STALE_TTL_SEC = 1800.0  # 30 min: better old data than no line
+    _benchmark_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+    def _price_bus_series(sym: str, cutoff) -> list[dict] | None:
+        """Pull a (ts, pct) series for `sym` from the local price-bus
+        sqlite. Pinned tickers (SPY by default) always have a full
+        session worth of ticks, so this is the authoritative 1d
+        source. Returns None when the bus has no usable data (ticker
+        not pinned, bus not reachable, <2 ticks in window).
+        """
+        import sqlite3 as _sq
+        root = Path(__file__).resolve().parents[3]
+        bus = root / "out" / "experiments"
+        if app.state.experiment is not None:
+            bus = bus / app.state.experiment.name
+        bus_db = bus / "price_bus.db"
+        if not bus_db.exists():
+            return None
+        try:
+            with _sq.connect(str(bus_db)) as conn:
+                # ts_recv is writer-side ISO (sortable); ts_event is
+                # Alpaca's native "YYYY-MM-DD HH:MM..." with a space
+                # separator - string-comparing it against a Python
+                # cutoff.isoformat() (T separator) rejects every row.
+                # ts_recv is the right field for the window clip; the
+                # <1s gap between recv and event is negligible for a
+                # chart that already samples at 1-min buckets.
+                rows = conn.execute(
+                    "SELECT ts_recv, price FROM price_ticks "
+                    "WHERE ticker = ? AND ts_recv >= ? "
+                    "ORDER BY id ASC",
+                    (sym, cutoff.isoformat()),
+                ).fetchall()
+        except Exception:  # noqa: BLE001
+            return None
+        if len(rows) < 2:
+            return None
+        baseline = float(rows[0][1])
+        if baseline <= 0:
+            return None
+        return [{"ts": r[0], "pct": (float(r[1]) / baseline - 1) * 100}
+                for r in rows]
+
     @app.get("/api/experiment/compare/benchmark")
     def experiment_compare_benchmark(
         symbol: str = "SPY", period: str = "1d",
     ) -> dict:
-        """Benchmark price series (via yfinance), normalised to %
-        change from the first bar in the window. Rendered as a dashed
-        overlay on the compare chart so arm lines can be read against
-        the market, not just against the session open. yfinance beats
-        Alpaca here because the dashboard sometimes runs on the uv
-        system python which doesn't have alpaca-py installed."""
+        """Benchmark price series normalised to % change from the first
+        bar in the window. Rendered as a dashed overlay on the compare
+        chart so arm lines can be read against the market.
+
+        Source priority:
+          1. Local price-bus sqlite (Alpaca stream, pinned ticker).
+             Used for the 1d intraday chart - no external calls, no
+             rate limits, sub-second freshness.
+          2. yfinance (cached) fallback. Used for periods longer than
+             the price-bus retention window, and as a safety net if
+             the price-bus has no data for this ticker (not pinned,
+             or just-restarted).
+        """
+        import time as _time
         sym = (symbol or "SPY").upper()
         cutoff = _period_cutoff(period)
+        cache_key = (sym, period)
+        now = _time.monotonic()
+
+        # Price-bus path for intraday. The bus holds pinned-symbol
+        # ticks for the full session (PRICE_BUS_PINNED_TTL_HOURS), so
+        # 1d queries never need yfinance when SPY is pinned.
+        if period == "1d":
+            series = _price_bus_series(sym, cutoff)
+            if series:
+                return {"symbol": sym, "period": period, "points": series,
+                        "baseline": None, "source": "price_bus"}
+
+        cached = _benchmark_cache.get(cache_key)
+        if cached is not None:
+            cached_at, cached_resp = cached
+            if now - cached_at < _BENCHMARK_FRESH_TTL_SEC:
+                return cached_resp
+
         try:
             import yfinance as yf
             # Map our period vocab to yfinance's. 1d wants 1-min bars
@@ -1624,17 +1908,15 @@ def create_app(
                 period=yf_period, interval=yf_interval, auto_adjust=False,
             )
             if df is None or df.empty:
-                return {"symbol": sym, "period": period, "points": []}
-            # Clip to >= cutoff (yfinance returns the full regular-day
-            # window, which overshoots our session-open cutoff).
+                raise RuntimeError("yfinance returned empty frame")
             idx = df.index.tz_convert("UTC") if df.index.tz is not None else df.index
             mask = idx >= cutoff
             df = df.loc[mask]
             if df.empty:
-                return {"symbol": sym, "period": period, "points": []}
+                raise RuntimeError("no bars after cutoff clip")
             baseline = float(df["Close"].iloc[0])
             if baseline <= 0:
-                return {"symbol": sym, "period": period, "points": []}
+                raise RuntimeError(f"non-positive baseline {baseline}")
             points = []
             for ts, close in zip(df.index, df["Close"], strict=False):
                 try:
@@ -1643,9 +1925,131 @@ def create_app(
                     iso = str(ts)
                 points.append({"ts": iso,
                                "pct": (float(close) / baseline - 1) * 100})
-            return {"symbol": sym, "period": period, "points": points,
+            resp = {"symbol": sym, "period": period, "points": points,
                     "baseline": baseline}
+            _benchmark_cache[cache_key] = (now, resp)
+            return resp
         except Exception as e:  # noqa: BLE001
+            # yfinance is throttle-prone; keep serving the last-good
+            # response for a longer stale window so the chart's SPY
+            # line doesn't vanish on every 429. Only return the empty
+            # error payload once the stale window itself expires.
+            if cached is not None:
+                cached_at, cached_resp = cached
+                if now - cached_at < _BENCHMARK_STALE_TTL_SEC:
+                    out = dict(cached_resp)
+                    out["stale"] = True
+                    out["last_error"] = str(e)
+                    return out
+            return {"symbol": sym, "period": period, "points": [],
+                    "error": str(e)}
+
+    _overnight_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+    @app.get("/api/experiment/compare/overnight")
+    def experiment_compare_overnight(
+        symbol: str = "SPY", period: str = "1d",
+    ) -> dict:
+        """Cumulative return of a hypothetical close-to-open hold on
+        `symbol` across the requested window - the overnight-only
+        strategy from Cliff/Cooper/Gulen 2008 and the NIGHT ETF.
+
+        Each daily bar contributes `open_t / close_{t-1} - 1`. We
+        chain these multiplicatively and timestamp each point at the
+        bar's open-of-day, so on the compare chart the line steps up
+        or down at each 09:30 ET and sits flat intraday - which is
+        the strategy's actual shape (no intraday trades).
+
+        Only used as a comparison overlay, not a tradeable arm. If the
+        LLM arms cannot beat a mechanical MOC->MOO cycle on SPY, that
+        is worth knowing.
+        """
+        import time as _time
+        sym = (symbol or "SPY").upper()
+        cutoff = _period_cutoff(period)
+        cache_key = (sym, period)
+        now = _time.monotonic()
+        cached = _overnight_cache.get(cache_key)
+        if cached is not None:
+            cached_at, cached_resp = cached
+            # Daily bars change at most once a day (when a new open
+            # prints), so a longer TTL than the intraday chart is
+            # fine. 10 min keeps it snappy if the user flips periods.
+            if now - cached_at < 600.0:
+                return cached_resp
+        try:
+            import yfinance as yf
+            # Daily bars for the window plus one preceding day so the
+            # first `open_t / close_{t-1}` has a `close_{t-1}` to
+            # reference. yfinance's "5d" / "1mo" period deliver this
+            # natively; "1d" needs an explicit 2d lookback window.
+            if period == "1d":
+                yf_period = "5d"
+            elif period in ("3d", "1w"):
+                yf_period = "1mo"
+            elif period in ("1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"):
+                yf_period = period
+            else:
+                yf_period = "5d"
+            df = yf.Ticker(sym).history(
+                period=yf_period, interval="1d", auto_adjust=False,
+            )
+            if df is None or len(df) < 2:
+                raise RuntimeError("yfinance returned <2 daily bars")
+            # Compute overnight return per day. The window-start
+            # cutoff clip happens AFTER computing returns so the first
+            # bar inside the window has a prior close to compare to.
+            # yfinance daily bars are stamped at midnight ET (04:00
+            # UTC), so comparing them against a 09:30 ET cutoff would
+            # drop today's bar. Clip by calendar date instead.
+            cutoff_date = cutoff.date()
+            opens = df["Open"].tolist()
+            closes = df["Close"].tolist()
+            idx = (df.index.tz_convert("UTC")
+                   if df.index.tz is not None else df.index)
+            cum = 1.0
+            points: list[dict] = []
+            for i in range(1, len(df)):
+                ts = idx[i]
+                bar_date = ts.date() if hasattr(ts, "date") else None
+                if bar_date is not None and bar_date < cutoff_date:
+                    # Still chain the return so cum reflects pre-
+                    # window overnight accumulation, but don't emit
+                    # a point for it.
+                    try:
+                        cum *= float(opens[i]) / float(closes[i - 1])
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                try:
+                    cum *= float(opens[i]) / float(closes[i - 1])
+                except Exception:  # noqa: BLE001
+                    continue
+                try:
+                    iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+                except Exception:  # noqa: BLE001
+                    iso = str(ts)
+                points.append({"ts": iso, "pct": (cum - 1) * 100})
+            # Normalize: subtract the first in-window point's pct so
+            # the line starts at 0% at window-open, matching how the
+            # arm lines are baselined.
+            if points:
+                base = points[0]["pct"]
+                for p in points:
+                    p["pct"] = p["pct"] - base
+            resp = {"symbol": sym, "period": period, "points": points,
+                    "source": "yfinance_daily"}
+            _overnight_cache[cache_key] = (now, resp)
+            return resp
+        except Exception as e:  # noqa: BLE001
+            if cached is not None:
+                cached_at, cached_resp = cached
+                # 2h stale window - overnight data is slow-moving.
+                if now - cached_at < 7200.0:
+                    out = dict(cached_resp)
+                    out["stale"] = True
+                    out["last_error"] = str(e)
+                    return out
             return {"symbol": sym, "period": period, "points": [],
                     "error": str(e)}
 

@@ -156,14 +156,16 @@ function CompareTooltip({ active, payload, label }: {
 
 type PerArmSortKey =
   | "arm_id" | "equity" | "delta_dollars" | "delta_pct" | "delta_vs_spy"
+  | "delta_vs_spy_overnight"
   | "cash_pct" | "positions_count" | "n_orders" | "turnover"
   | "regen_cost_last5_avg" | "cache_hit_pct";
 
 function PerArmSummaryCard({
-  summary, spyPct,
+  summary, spyPct, overnightPct,
 }: {
   summary: CompareSummaryResp | undefined;
   spyPct: number | null;
+  overnightPct: number | null;
 }) {
   // Click a header to sort by that column: first click descending,
   // second click ascending, third click same column keeps the toggle.
@@ -180,6 +182,11 @@ function PerArmSummaryCard({
     if (key === "delta_vs_spy") {
       const dp = r.delta_pct as number | undefined;
       return dp === undefined || spyPct === null ? undefined : dp - spyPct;
+    }
+    if (key === "delta_vs_spy_overnight") {
+      const dp = r.delta_pct as number | undefined;
+      return dp === undefined || overnightPct === null
+        ? undefined : dp - overnightPct;
     }
     return r[key] as number | string | undefined;
   };
@@ -236,6 +243,12 @@ function PerArmSummaryCard({
                   title={spyPct !== null
                     ? `SPY today: ${spyPct >= 0 ? "+" : ""}${spyPct.toFixed(3)}%`
                     : "SPY benchmark pending"}
+                />
+                <Header
+                  k="delta_vs_spy_overnight" label="Δ vs O/N" align="right"
+                  title={overnightPct !== null
+                    ? `SPY overnight (close->open), cumulative in-window: ${overnightPct >= 0 ? "+" : ""}${overnightPct.toFixed(3)}%`
+                    : "SPY overnight baseline pending"}
                 />
                 <Header k="cash_pct" label="cash %" align="right" />
                 <Header k="positions_count" label="pos" align="right" />
@@ -296,6 +309,15 @@ function PerArmSummaryCard({
                     )}>
                       {row.delta_pct === undefined || spyPct === null ? "-"
                         : `${(row.delta_pct - spyPct) >= 0 ? "+" : ""}${(row.delta_pct - spyPct).toFixed(3)}%`}
+                    </td>
+                    <td className={cn(
+                      "py-2 text-right tabular-nums",
+                      row.delta_pct === undefined || overnightPct === null
+                        ? "text-muted-foreground"
+                        : (row.delta_pct - overnightPct) >= 0 ? "text-success" : "text-danger",
+                    )}>
+                      {row.delta_pct === undefined || overnightPct === null ? "-"
+                        : `${(row.delta_pct - overnightPct) >= 0 ? "+" : ""}${(row.delta_pct - overnightPct).toFixed(3)}%`}
                     </td>
                     <td className="py-2 text-right tabular-nums">
                       {row.cash_pct === undefined ? "-" : `${row.cash_pct.toFixed(1)}%`}
@@ -366,7 +388,7 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
     { refreshInterval: 15_000 },
   );
   const { data: reactions } = useSWR<NewsReactionsResp>(
-    "/api/experiment/compare/news-reactions?limit=30",
+    "/api/experiment/compare/news-reactions?limit=200&window_sec=86400&scan_limit=50000",
     fetcher,
     { refreshInterval: 15_000 },
   );
@@ -374,6 +396,11 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
     "/api/experiment/compare/orders",
     fetcher,
     { refreshInterval: 20_000 },
+  );
+  const { data: overnightResp } = useSWR<BenchmarkResp>(
+    `/api/experiment/compare/overnight?symbol=SPY&period=${tf.period}`,
+    fetcher,
+    { refreshInterval: 60_000 },
   );
   const { data: benchResp } = useSWR<BenchmarkResp>(
     `/api/experiment/compare/benchmark?symbol=SPY&period=${tf.period}`,
@@ -471,6 +498,14 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
       .map((p) => ({ ts: new Date(p.ts).getTime(), pct: p.pct }))
       .sort((a, b) => a.ts - b.ts);
 
+    // Overnight-only SPY (close-to-open accumulation), after
+    // Cliff/Cooper/Gulen 2008. A mechanical MOC->MOO cycle the arms
+    // should at least beat.
+    const overnightSeries: { ts: number; pct: number }[] =
+      (overnightResp?.points ?? [])
+        .map((p) => ({ ts: new Date(p.ts).getTime(), pct: p.pct }))
+        .sort((a, b) => a.ts - b.ts);
+
     const allTs = Array.from(new Set([
       ...Object.values(perArmNormalized).flatMap((s) => s.map((p) => p.ts)),
       ...Object.values(markersByArm).flatMap((m) => Object.keys(m).map(Number)),
@@ -498,19 +533,32 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
         else break;
       }
       row.SPY = spy;
+      let overnight: number | null = null;
+      for (const p of overnightSeries) {
+        if (p.ts <= ts) overnight = p.pct;
+        else break;
+      }
+      row.SPY_OVERNIGHT = overnight;
       return row;
     });
-  }, [equity, liveByArm, ordersResp, benchResp]);
+  }, [equity, liveByArm, ordersResp, benchResp, overnightResp]);
 
   return (
     <div className="space-y-4">
-      <PerArmSummaryCard summary={summary} spyPct={(() => {
-        const pts = benchResp?.points ?? [];
-        return pts.length > 0 ? pts[pts.length - 1].pct : null;
-      })()} />
+      <PerArmSummaryCard
+        summary={summary}
+        spyPct={(() => {
+          const pts = benchResp?.points ?? [];
+          return pts.length > 0 ? pts[pts.length - 1].pct : null;
+        })()}
+        overnightPct={(() => {
+          const pts = overnightResp?.points ?? [];
+          return pts.length > 0 ? pts[pts.length - 1].pct : null;
+        })()}
+      />
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm flex items-center justify-between">
+          <CardTitle className="text-sm flex items-center justify-between gap-4">
             <span>
               Experiment comparison
               {summary ? (
@@ -612,6 +660,17 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
                   name="SPY"
                   isAnimationActive={false}
                 />
+                <Line
+                  type="stepAfter"
+                  dataKey="SPY_OVERNIGHT"
+                  stroke="#f59e0b"
+                  strokeWidth={1.25}
+                  strokeDasharray="2 4"
+                  dot={false}
+                  connectNulls
+                  name="SPY overnight only"
+                  isAnimationActive={false}
+                />
                 {armIds.map((id, i) => {
                   const color = ARM_COLORS[i % ARM_COLORS.length];
                   return (
@@ -691,7 +750,7 @@ export function ExperimentCompare({ timeframe }: { timeframe: Timeframe }) {
             {reactions?.news_reactions ? (
               <span className="ml-2 text-xs font-normal text-muted-foreground">
                 last {reactions.news_reactions.length} · reactivity window
-                5 min
+                today
               </span>
             ) : null}
           </CardTitle>

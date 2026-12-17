@@ -199,7 +199,27 @@ _register(
 )
 _register(
     "AGENTIC_PRICE_BUS_TTL_HOURS", 2.0, "float",
-    "Retention window for price_bus.db price_ticks rows.",
+    "Retention window for price_bus.db price_ticks rows. Pinned symbols "
+    "(see AGENTIC_PRICE_BUS_PINNED_SYMBOLS) get a longer retention window "
+    "controlled by AGENTIC_PRICE_BUS_PINNED_TTL_HOURS so the dashboard "
+    "benchmark endpoint has a full session worth of bars to render.",
+)
+_register(
+    "AGENTIC_PRICE_BUS_PINNED_SYMBOLS", "SPY", "str_opt",
+    "Comma-separated tickers that the price-bus always subscribes to "
+    "regardless of arm registrations, and that bypass the "
+    "AGENTIC_PRICE_BUS_MAX_SYMBOLS cap. Default 'SPY' so the dashboard's "
+    "benchmark overlay reads from the local sqlite rather than yfinance, "
+    "whose public endpoint 429s under the dashboard's polling and blanks "
+    "the SPY line for minutes at a time. Empty disables pinning.",
+)
+_register(
+    "AGENTIC_PRICE_BUS_PINNED_TTL_HOURS", 24.0, "float",
+    "Retention window for pinned-symbol ticks. 24h covers a full "
+    "trading day plus post-market without having to raise the general "
+    "AGENTIC_PRICE_BUS_TTL_HOURS (which would bloat storage for every "
+    "arm-held ticker). SPY alone at ~1 tick/sec * 6.5h is ~23k rows/day "
+    "- trivial.",
 )
 _register(
     "AGENTIC_NEWS_STORE_TTL_DAYS", 30.0, "float",
@@ -245,6 +265,18 @@ _register(
     "paper tier has gone fully silent on us before and we had no telemetry "
     "to tell silent-ws apart from quiet-market until REST poller inserts "
     "proved news existed. 0 disables.",
+)
+_register(
+    "AGENTIC_NEWS_WS_KEY_SUFFIX", "I", "str",
+    "Which Alpaca key the news-bus websocket writer authenticates with. "
+    "Empty string = ALPACA_API_KEY (primary, historical default); a single "
+    "letter B..I = ALPACA_API_KEY_<letter> / ALPACA_API_SECRET_<letter>. "
+    "Defaults to I because the primary key's ws went silent for an hour "
+    "at a stretch while REST polls on the arm keys kept returning fresh "
+    "rows the same minute, which points at per-key ws degradation rather "
+    "than a client bug. This is the first key in a rotation pool; the "
+    "watchdog moves to the next one on prolonged silence. The REST poll "
+    "rotation skips whichever key the ws is on.",
 )
 _register(
     "AGENTIC_PRE_MARKET_PLAN_ENABLED", True, "bool_01",

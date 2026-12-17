@@ -179,11 +179,12 @@ def _backfill_news_since(
     return n
 
 
-def _arm_key_pairs() -> list[tuple[str, str, str]]:
+def _arm_key_pairs(exclude: str = "") -> list[tuple[str, str, str]]:
     """Rotation set for the REST poller. Reads
     ALPACA_API_KEY_[B..I] + ALPACA_API_SECRET_[B..I] from env.
-    We skip the main key the websocket uses so a REST burst never
-    competes with the ws's own quota.
+    `exclude` drops the letter whose key is already in use by the
+    news-bus websocket writer, so one key never hosts both a REST
+    poll AND a ws connection against Alpaca's 1-conn-per-key limit.
     """
     import os
 
@@ -196,13 +197,76 @@ def _arm_key_pairs() -> list[tuple[str, str, str]]:
     except ImportError:
         pass
 
+    skip = (exclude or "").upper()
     out: list[tuple[str, str, str]] = []
     for letter in "BCDEFGHI":
+        if letter == skip:
+            continue
         k = os.environ.get(f"ALPACA_API_KEY_{letter}")
         sec = os.environ.get(f"ALPACA_API_SECRET_{letter}")
         if k and sec:
             out.append((letter, k, sec))
     return out
+
+
+def _resolve_ws_candidates(
+    suffix: str, primary_key: str, primary_secret: str,
+) -> list[tuple[str, str, str]]:
+    """Ordered pool of (label, api_key, api_secret) tuples the ws
+    writer can rotate through. First entry is the preferred key from
+    `suffix`; the rest are every other arm key in env + primary at
+    the tail as last-resort fallback.
+
+    Empty suffix -> primary first, then B..I.
+    Letter -> that letter first, then the others (B..I minus letter)
+      in alphabetical order, then primary.
+
+    The watchdog advances the index on prolonged silence; when the
+    pool is exhausted it wraps so a transient dip on key X doesn't
+    pin us to a different key forever.
+    """
+    import os
+
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    primary_entry = ("primary", primary_key, primary_secret)
+    arm_entries: list[tuple[str, str, str]] = []
+    for letter in "BCDEFGHI":
+        k = os.environ.get(f"ALPACA_API_KEY_{letter}")
+        sec = os.environ.get(f"ALPACA_API_SECRET_{letter}")
+        if k and sec:
+            arm_entries.append((letter, k, sec))
+
+    preferred = (suffix or "").strip().upper()
+    if not preferred:
+        return [primary_entry, *arm_entries]
+    chosen = next((e for e in arm_entries if e[0] == preferred), None)
+    if chosen is None:
+        logger.warning(
+            "news ws key suffix=%s requested but env is missing "
+            "ALPACA_API_KEY_%s/SECRET_%s - falling back to primary",
+            preferred, preferred, preferred,
+        )
+        return [primary_entry, *arm_entries]
+    rest = [e for e in arm_entries if e[0] != preferred]
+    return [chosen, *rest, primary_entry]
+
+
+# Rotation state shared between the ws factory, the watchdog thread,
+# and the REST poller. Writes are small atomic slot updates - the GIL
+# plus the single-writer pattern (watchdog is the only mutator of
+# index / stream_ref) is enough; no lock needed.
+_WS_KEY_STATE: dict = {
+    "candidates": [],         # list[(label, key, secret)]
+    "index": 0,                # current slot
+    "stream_ref": [None],      # mutable slot holding the live NewsDataStream
+    "exclude_slot": [""],      # letter the REST poller must skip, "" = none
+    "rotations": 0,            # cumulative rotation count for telemetry
+}
 
 
 def _rest_poll_once(
@@ -268,14 +332,20 @@ def _start_rest_poll_thread(
     *,
     interval_sec: int,
     lookback_sec: int,
+    exclude_key_slot: list[str] | None = None,
 ) -> None:
     """Daemon thread that supplements the ws with REST polls. See
     AGENTIC_NEWS_REST_POLL_SEC. Rotates arm keys round-robin so no
     single key sees burst load, and so a 429 on one key doesn't
-    pause the whole feed.
+    pause the whole feed. `exclude_key_slot` is a mutable single-slot
+    list the ws rotation writes to; the poller re-reads it each tick
+    so a mid-session rotation takes effect on the very next poll.
     """
-    key_pairs = _arm_key_pairs()
-    if not key_pairs:
+    def _current_exclude() -> str:
+        return exclude_key_slot[0] if exclude_key_slot else ""
+
+    initial_pairs = _arm_key_pairs(exclude=_current_exclude())
+    if not initial_pairs:
         logger.info(
             "news REST poller: no ALPACA_API_KEY_[B..I] set; skipping",
         )
@@ -285,7 +355,7 @@ def _start_rest_poll_thread(
         idx = 0
         logger.info(
             "news REST poller armed: interval=%ds lookback=%ds keys=%d",
-            interval_sec, lookback_sec, len(key_pairs),
+            interval_sec, lookback_sec, len(initial_pairs),
         )
         hb_polls = 0
         hb_inserted = 0
@@ -293,6 +363,11 @@ def _start_rest_poll_thread(
         hb_every = max(1, 600 // max(interval_sec, 1))
         while True:
             time.sleep(interval_sec)
+            # Re-resolve each tick so a mid-session ws rotation updates
+            # the exclude set. Falls back to initial_pairs if the live
+            # exclude set would drain the pool.
+            key_pairs = (_arm_key_pairs(exclude=_current_exclude())
+                         or initial_pairs)
             letter, k_id, k_sec = key_pairs[idx % len(key_pairs)]
             idx += 1
             try:
@@ -453,41 +528,89 @@ def _start_finnhub_poll_thread(
     t.start()
 
 
-def _start_ws_watchdog_thread(*, stale_warn_sec: int) -> None:
+def _rotate_ws_key_to_next() -> tuple[str, str]:
+    """Advance the rotation index and force the live stream to close
+    so the supervisor's reconnect loop picks up the new key via
+    `_factory`. Returns (old_label, new_label) for logging.
+    """
+    pool = _WS_KEY_STATE["candidates"]
+    if len(pool) <= 1:
+        return (pool[0][0] if pool else "none",
+                pool[0][0] if pool else "none")
+    old_idx = _WS_KEY_STATE["index"]
+    new_idx = (old_idx + 1) % len(pool)
+    _WS_KEY_STATE["index"] = new_idx
+    _WS_KEY_STATE["rotations"] += 1
+    old_label = pool[old_idx][0]
+    new_label = pool[new_idx][0]
+
+    # Signal the live stream to close. alpaca-py's NewsDataStream
+    # inherits a stop_ws() that queues a close on the ws's own event
+    # loop; safe to call from a different thread.
+    stream = _WS_KEY_STATE["stream_ref"][0]
+    if stream is not None:
+        try:
+            stream.stop_ws()
+        except Exception as e:  # noqa: BLE001
+            # If stop_ws fails the supervisor will still reconnect on
+            # the next natural error; just note it and move on.
+            logger.warning("stop_ws failed during rotation: %s", e)
+    return (old_label, new_label)
+
+
+def _start_ws_watchdog_thread(*, stale_warn_sec: int, rotate: bool = True) -> None:
     """Watchdog for the Alpaca news ws. Logs a WARNING when the socket
     has gone this many seconds without delivering a frame, so a silent
     socket (fiscal.ai paper tier has done this to us) can't masquerade
     as a quiet news window. Sampled from the single-slot module
     _WS_LAST_FRAME_AT that _on_news stamps on every frame.
+
+    When `rotate` is True and the candidate pool has >1 entries, the
+    watchdog also advances `_WS_KEY_STATE` to the next key on the first
+    silent-threshold crossing, so a persistently dead key doesn't
+    strand the socket. Only one rotation per silent streak - the
+    `warned` latch gates it until a frame lands on the new key (or
+    the next streak crosses the threshold on that key too).
     """
-    # Check at a quarter of the threshold so the warning lands within
-    # 25% of the actual silence window - sampling faster is pointless.
     check_sec = max(30, stale_warn_sec // 4)
 
     def _loop() -> None:
         logger.info(
-            "news ws watchdog armed: stale_warn=%ds check_every=%ds",
-            stale_warn_sec, check_sec,
+            "news ws watchdog armed: stale_warn=%ds check_every=%ds "
+            "rotate=%s pool_size=%d",
+            stale_warn_sec, check_sec, rotate,
+            len(_WS_KEY_STATE["candidates"]),
         )
         warned = False
         while True:
             time.sleep(check_sec)
             last = _WS_LAST_FRAME_AT[0]
             if last is None:
-                # No frame ever. Only warn once we're past the threshold
-                # since startup (approximated by wall time; writer logs
-                # its start line so operators can diff).
                 continue
             silence = (datetime.now(UTC) - last).total_seconds()
             if silence >= stale_warn_sec:
                 if not warned:
+                    cur = _WS_KEY_STATE["candidates"][
+                        _WS_KEY_STATE["index"]
+                    ][0] if _WS_KEY_STATE["candidates"] else "?"
                     logger.warning(
-                        "news ws silent for %ds (threshold=%ds). "
+                        "news ws silent for %ds on key=%s (threshold=%ds). "
                         "Socket may be dead or Alpaca is not pushing - "
-                        "REST poller is covering the gap; if this "
-                        "persists consider a resubscribe/reconnect.",
-                        int(silence), stale_warn_sec,
+                        "REST poller is covering the gap.",
+                        int(silence), cur, stale_warn_sec,
                     )
+                    if rotate and len(_WS_KEY_STATE["candidates"]) > 1:
+                        old_label, new_label = _rotate_ws_key_to_next()
+                        logger.warning(
+                            "news ws rotating key %s -> %s "
+                            "(rotation #%d)",
+                            old_label, new_label,
+                            _WS_KEY_STATE["rotations"],
+                        )
+                        # Reset the frame clock so we give the new key
+                        # a full stale_warn_sec window to prove itself
+                        # before the next rotation decision.
+                        _WS_LAST_FRAME_AT[0] = datetime.now(UTC)
                     warned = True
             elif warned:
                 logger.info(
@@ -605,15 +728,36 @@ def run_bus_writer(bus_url: str) -> int:
             news_store_path,
         )
 
+    # Build the ws candidate pool once; the preferred key is index 0,
+    # and the watchdog advances the index on prolonged silence.
+    candidates = _resolve_ws_candidates(
+        suffix=flags.NEWS_WS_KEY_SUFFIX,
+        primary_key=s.alpaca_api_key,
+        primary_secret=s.alpaca_api_secret,
+    )
+    _WS_KEY_STATE["candidates"] = candidates
+    _WS_KEY_STATE["index"] = 0
+    initial_label = candidates[0][0] if candidates else "none"
+    _WS_KEY_STATE["exclude_slot"][0] = (
+        initial_label if initial_label != "primary" else ""
+    )
+    logger.info(
+        "news ws candidate pool: %s (preferred=%s)",
+        [c[0] for c in candidates], initial_label,
+    )
+
     # REST poller: supplements the ws tier (fiscal.ai only on paper)
     # with Benzinga items pulled via REST. Keyed on arm B..I creds so
-    # we don't share the main-key quota the ws is using.
+    # we don't share whatever key the ws is currently using. The
+    # exclude slot is re-read each tick so a rotation during the day
+    # takes effect on the very next REST poll.
     rest_poll_sec = int(flags.NEWS_REST_POLL_SEC)
     if rest_poll_sec > 0:
         _start_rest_poll_thread(
             db_path, status,
             interval_sec=rest_poll_sec,
             lookback_sec=int(flags.NEWS_REST_LOOKBACK_SEC),
+            exclude_key_slot=_WS_KEY_STATE["exclude_slot"],
         )
 
     # Finnhub /news: third source on the bus. ~40% headline overlap
@@ -651,10 +795,15 @@ def run_bus_writer(bus_url: str) -> int:
         _start_ws_watchdog_thread(stale_warn_sec=ws_stale_warn_sec)
 
     def _factory():
-        return NewsDataStream(
-            api_key=s.alpaca_api_key,
-            secret_key=s.alpaca_api_secret,
+        pool = _WS_KEY_STATE["candidates"]
+        label, k, sec = pool[_WS_KEY_STATE["index"] % len(pool)]
+        _WS_KEY_STATE["exclude_slot"][0] = (
+            label if label != "primary" else ""
         )
+        stream = NewsDataStream(api_key=k, secret_key=sec)
+        _WS_KEY_STATE["stream_ref"][0] = stream
+        logger.info("news ws writer using key=%s", label)
+        return stream
 
     def _run(stream):
         stream.subscribe_news(_on_news, "*")

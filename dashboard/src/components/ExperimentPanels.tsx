@@ -744,12 +744,20 @@ export function ArmEquitySparklines() {
                 <div className="truncate text-[10px] text-muted-foreground">
                   {lbl.feature}
                 </div>
-                <div className="h-10">
+                <div className="h-14">
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={series}>
+                    <LineChart data={series}
+                      margin={{ top: 4, right: 2, bottom: 2, left: 2 }}>
+                      {/* Explicit tight YAxis - default "auto" rounds the
+                          domain out so a $150 move on $100k gets drawn
+                          nearly flat. dataMin/dataMax hugs the actual
+                          range; hide keeps the sparkline clean. */}
+                      <YAxis domain={["dataMin", "dataMax"]} hide />
                       <Line type="monotone" dataKey="v"
-                        stroke={armColor(a.arm_id)} strokeWidth={1.25}
-                        dot={false} isAnimationActive={false} />
+                        stroke={armColor(a.arm_id)} strokeWidth={1.5}
+                        dot={{ r: 1.5, fill: armColor(a.arm_id),
+                               stroke: "none" }}
+                        isAnimationActive={false} />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>

@@ -1,8 +1,17 @@
 import useSWR from "swr";
-import { Database, DollarSign, Gauge, Users, Zap } from "lucide-react";
+import { Database, Gauge, Receipt, Users, Zap } from "lucide-react";
 import { fetcher } from "@/lib/api";
 import type { JevLatencyResp } from "@/lib/api";
 import { cn } from "@/lib/utils";
+
+type LlmCostResp = {
+  date: string;
+  providers: Record<string, {
+    calls: number; cost_usd: number;
+    prompt_tokens: number; completion_tokens: number;
+  }>;
+  total_usd: number;
+};
 
 // First-paint fallbacks. Live caps come from /api/experiment/status
 // (xai_cap_usd / ensemble_cap_usd), served from flags.py; these only
@@ -32,11 +41,12 @@ type StatusResp = {
 type JevCacheResp = { hits: number; stores: number; hit_rate_pct: number };
 
 function Tile({
-  label, value, hint, icon: Icon, accent = "text-foreground",
+  label, value, hint, inlineHint, icon: Icon, accent = "text-foreground",
 }: {
   label: string;
   value: string;
   hint?: string;
+  inlineHint?: React.ReactNode;
   icon: React.ComponentType<{ className?: string }>;
   accent?: string;
 }) {
@@ -49,7 +59,14 @@ function Tile({
         <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
           {label}
         </div>
-        <div className={cn("text-sm font-semibold tabular", accent)}>{value}</div>
+        <div className="flex min-w-0 items-baseline gap-2">
+          <div className={cn("text-sm font-semibold tabular", accent)}>{value}</div>
+          {inlineHint && (
+            <div className="truncate text-[11px] tabular text-muted-foreground">
+              {inlineHint}
+            </div>
+          )}
+        </div>
         {hint && (
           <div className="truncate text-[10px] tabular text-muted-foreground">
             {hint}
@@ -73,6 +90,10 @@ export function ExperimentHeaderStrip() {
   const { data: lat } = useSWR<JevLatencyResp>(
     "/api/experiment/jev-latency?limit=400",
     fetcher, { refreshInterval: 60_000 },
+  );
+  const { data: llmCost } = useSWR<LlmCostResp>(
+    "/api/experiment/llm-cost/providers",
+    fetcher, { refreshInterval: 30_000 },
   );
 
   const arms = status?.arms ?? [];
@@ -119,6 +140,11 @@ export function ExperimentHeaderStrip() {
     + (cc.fundamentals_today ?? 0)
     + (cc.social_today ?? 0);
 
+  const oai = llmCost?.providers.openai.cost_usd ?? 0;
+  const ant = llmCost?.providers.anthropic.cost_usd ?? 0;
+  const xaiLlm = llmCost?.providers.xai.cost_usd ?? 0;
+  const llmTotal = llmCost?.total_usd ?? 0;
+
   return (
     <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-5">
       <Tile
@@ -133,13 +159,6 @@ export function ExperimentHeaderStrip() {
         accent={trading.length === total ? "text-success"
           : trading.length === 0 ? "text-danger"
           : "text-foreground"}
-      />
-      <Tile
-        icon={DollarSign}
-        label="Daily spend caps"
-        value={`$${(xai + ens).toFixed(2)}`}
-        hint={`xAI $${xai.toFixed(2)}/${xaiCap.toFixed(0)} · ens $${ens.toFixed(2)}/${ensCap.toFixed(0)}`}
-        accent={capAccent(worstCapPct)}
       />
       <Tile
         icon={Zap}
@@ -167,6 +186,22 @@ export function ExperimentHeaderStrip() {
           + ` · fund ${cc.fundamentals_today ?? 0}`
           + ` · soc ${cc.social_today ?? 0}`
         }
+      />
+      <Tile
+        icon={Receipt}
+        label="LLM $ today"
+        value={llmCost ? `$${llmTotal.toFixed(2)}` : "—"}
+        inlineHint={llmCost ? (
+          <>
+            <span style={{ color: "#10a37f" }}>oai</span>{" "}
+            ${oai.toFixed(2)}{"  "}
+            <span style={{ color: "#d97757" }}>ant</span>{" "}
+            ${ant.toFixed(2)}{"  "}
+            <span style={{ color: "#1d9bf0" }}>xai</span>{" "}
+            ${xaiLlm.toFixed(2)}
+          </>
+        ) : undefined}
+        accent={capAccent(worstCapPct)}
       />
     </div>
   );

@@ -12,6 +12,13 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_pinned_symbols(monkeypatch):
+    """Pinned symbols are a production default; the tests here reason
+    about arm registrations alone unless they opt in."""
+    monkeypatch.setenv("AGENTIC_PRICE_BUS_PINNED_SYMBOLS", "")
+
+
 def _insert_tick(db_path: Path, ticker: str, price: float,
                  recv_offset_sec: float = 0.0) -> None:
     ts = (datetime.now(UTC) - timedelta(seconds=recv_offset_sec)).isoformat()
@@ -206,6 +213,25 @@ def test_read_desired_tickers_unions_arms_and_ttl_prunes(tmp_path,
     time.sleep(0.7)
     desired = _read_desired_tickers(db)
     assert desired == set()
+
+
+def test_read_desired_tickers_keeps_pinned_symbols(tmp_path, monkeypatch):
+    """Pinned symbols ride along regardless of arm registrations or TTL."""
+    from agentic_investor.experiments import price_bus
+    from agentic_investor.experiments.price_bus import (
+        PriceBusClient,
+        _read_desired_tickers,
+        init_price_bus_tables,
+    )
+
+    db = tmp_path / "pb.db"
+    init_price_bus_tables(db)
+    monkeypatch.setattr(price_bus, "_SUBSCRIPTION_TTL_SEC", 0.5)
+    monkeypatch.setenv("AGENTIC_PRICE_BUS_PINNED_SYMBOLS", "spy, qqq")
+    PriceBusClient(f"sqlite:///{db}", arm_id="A").register({"AAPL"})
+    assert _read_desired_tickers(db) == {"AAPL", "SPY", "QQQ"}
+    time.sleep(0.7)
+    assert _read_desired_tickers(db) == {"SPY", "QQQ"}
 
 
 def test_get_bus_client_returns_none_without_env(monkeypatch):

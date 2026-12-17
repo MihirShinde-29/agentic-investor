@@ -76,6 +76,13 @@ arms:
   E:  # B + cross-model ensemble (M14 piece #15). gpt-4o-mini + Haiku
       # parallel allocator calls, blend/vote on weights, attenuate on
       # disagreement.
+      #
+      # Tried swapping Haiku for Gemini flash to cut cost. Gemini's free
+      # tier rejects every call ("TotalCachedContentStorageTokensPerModel
+      # FreeTier limit=0") because litellm forwards our Anthropic
+      # cache_control markers and Google bills them as cached storage.
+      # Staying on Haiku until Gemini billing is on or llm/client.py
+      # strips cache_control for non-Anthropic providers.
     alpaca_account: quinary
     config_diff: {}
     env:
@@ -85,8 +92,17 @@ arms:
 
   F:  # B + PEAD (post-earnings-drift) handling. Finnhub earnings
       # calendar + 30-day post-earnings tag + surprise up/down-weight.
+      #
+      # Wider drift caps than the other arms. PEAD's whole thesis is
+      # concentrated single-ticker moves on earnings surprise, so the
+      # 15pp single / 8pp avg guard was skipping nearly every proposal
+      # (25-30pp singles, 11-19pp avgs) and F went a full day with no
+      # orders. 25/12 lets a real PEAD call land but still catches a
+      # runaway hallucinated blowup.
     alpaca_account: senary
-    config_diff: {}
+    config_diff:
+      max_single_delta_pct: 25
+      max_avg_drift_pct: 12
     env:
       AGENTIC_JEV_MATERIALITY_ENABLED: "1"
       AGENTIC_WHIPSAW_GUARD_WINDOW_MIN: "15"

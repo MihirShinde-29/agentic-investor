@@ -70,18 +70,30 @@ def init_price_bus_tables(db_path: Path) -> None:
         )
 
 
+def _pinned_symbols() -> set[str]:
+    """Dashboard-pinned tickers that the writer must always subscribe
+    to regardless of arm registrations (see
+    AGENTIC_PRICE_BUS_PINNED_SYMBOLS). Returned uppercased.
+    """
+    from agentic_investor.flags import flags
+    raw = flags.PRICE_BUS_PINNED_SYMBOLS or ""
+    return {t.strip().upper() for t in raw.split(",") if t.strip()}
+
+
 def _read_desired_tickers(db_path: Path) -> set[str]:
-    """Union of currently-desired tickers across all arms, capped at
-    AGENTIC_PRICE_BUS_MAX_SYMBOLS (default 30 — Alpaca paper's per-
-    connection cap for stock trade subscriptions).
+    """Union of currently-desired tickers across all arms (capped at
+    AGENTIC_PRICE_BUS_MAX_SYMBOLS) plus any pinned symbols.
 
     Alpaca returns `symbol limit exceeded (405)` on the whole
-    subscribe_trades call once the total exceeds the cap, so we must
-    do the cap client-side. Ordering by MAX(updated_at) DESC keeps the
-    freshest arm registrations (most likely to be held/on-deck NOW)
-    and drops the stalest ones. TTL cutoff still applies so a ticker
-    an arm hasn't touched in `_SUBSCRIPTION_TTL_SEC` won't consume a
-    slot regardless.
+    subscribe_trades call once the total exceeds the cap, so we cap
+    the arm-driven subset client-side. Ordering by MAX(updated_at)
+    DESC keeps the freshest arm registrations (most likely to be
+    held/on-deck NOW) and drops the stalest ones. TTL cutoff still
+    applies so a ticker an arm hasn't touched in
+    `_SUBSCRIPTION_TTL_SEC` won't consume a slot regardless.
+
+    Pinned symbols are added AFTER the cap so SPY (and anything the
+    dashboard needs for benchmarks) can never be evicted by arm churn.
     """
     from agentic_investor.flags import flags
     cap = int(flags.PRICE_BUS_MAX_SYMBOLS)
@@ -97,7 +109,7 @@ def _read_desired_tickers(db_path: Path) -> set[str]:
             "LIMIT ?",
             (cutoff, cap),
         ).fetchall()
-    return {r[0] for r in rows}
+    return {r[0] for r in rows} | _pinned_symbols()
 
 
 def _insert_price_tick(
@@ -211,20 +223,47 @@ def run_price_bus_writer(bus_url: str) -> int:
 
     # TTL purge: drop price_ticks older than PRICE_BUS_TTL_HOURS (default
     # 2h; only current-session ticks are needed by the reaction-price
-    # fetcher + drift calc). Sweep every 5 min. price_subscriptions has
-    # its own 5-min-window TTL in `_read_desired_tickers`, no purge
-    # needed there.
+    # fetcher + drift calc). Pinned symbols (SPY by default) use the
+    # longer PRICE_BUS_PINNED_TTL_HOURS window so the dashboard
+    # benchmark overlay has a full session of bars to render. Sweep
+    # every 5 min. price_subscriptions has its own 5-min-window TTL in
+    # `_read_desired_tickers`, no purge needed there.
     price_ttl_h = flags.PRICE_BUS_TTL_HOURS
+    pinned_ttl_h = flags.PRICE_BUS_PINNED_TTL_HOURS
 
     def _purge_ticks(conn):
         from datetime import timedelta
-        cutoff = (
+        pinned = _pinned_symbols()
+        normal_cutoff = (
             datetime.now(UTC) - timedelta(hours=price_ttl_h)
         ).isoformat()
+        if not pinned:
+            cur = conn.execute(
+                "DELETE FROM price_ticks WHERE ts_recv < ?",
+                (normal_cutoff,),
+            )
+            return cur.rowcount
+        pinned_cutoff = (
+            datetime.now(UTC) - timedelta(hours=pinned_ttl_h)
+        ).isoformat()
+        placeholders = ",".join("?" * len(pinned))
+        # Two-step: aggressively prune non-pinned at the short cutoff,
+        # then prune pinned at their own longer cutoff. SQL-side split
+        # keeps the hot per-tick INSERT path untouched.
+        params = (normal_cutoff, *pinned)
         cur = conn.execute(
-            "DELETE FROM price_ticks WHERE ts_recv < ?", (cutoff,),
+            f"DELETE FROM price_ticks WHERE ts_recv < ? "
+            f"AND ticker NOT IN ({placeholders})",
+            params,
         )
-        return cur.rowcount
+        n = cur.rowcount
+        params_pinned = (pinned_cutoff, *pinned)
+        cur = conn.execute(
+            f"DELETE FROM price_ticks WHERE ts_recv < ? "
+            f"AND ticker IN ({placeholders})",
+            params_pinned,
+        )
+        return n + cur.rowcount
 
     start_purge_thread(
         db_path, _purge_ticks,
